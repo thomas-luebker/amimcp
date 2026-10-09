@@ -365,11 +365,23 @@ than a client one.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AMIGA_HOST` | *(required)* | The Amiga's IP address or hostname |
+| `AMIGA_HOST` | *(required)* | The Amiga's IP address or hostname, or `auto` to find it on the LAN (see below) |
+| `AMIGA_SCAN` | *(all local /24s)* | With `auto`: networks to search, comma-separated, e.g. `192.168.1.0/24` |
 | `AMIGA_PORT` | `7846` | Port `amiagent` listens on |
 | `AMIGA_TOKEN` | *(none)* | Must match the agent's `TOKEN=` |
 | `AMIGA_TIMEOUT` | `30` | Default per-request timeout, seconds |
 | `AMIGA_CLIENT` | `<folder>-<pid>` | This server's name for leases (`amiga_claim`) and in `ENV:amiagent.prio` |
+
+### Finding the Amiga automatically
+
+An Amiga on DHCP does not keep its address, and Roadshow does not register a
+name with the router, so `AMIGA_HOST=auto` makes `amimcp` look for the agent
+itself: it tries port `7846` on every address of the PC's local `/24` networks
+in parallel (a couple of seconds) and keeps the first one that answers a `PING`
+with a proper frame. The search runs at startup, and again when the address it
+found stops answering, so the Amiga can reboot into a new lease without
+touching the config. `AMIGA_SCAN` limits the search to the networks you name.
+The token still gates every command; discovery only finds the door.
 
 ## Security — read this before opening the port
 

@@ -865,5 +865,42 @@ class TestSgrabFallback(unittest.TestCase):
         self.assertEqual(grab, ["C:sgrab PNG RAM:amimcp-grab.png"])
 
 
+class TestDiscovery(Base):
+    """AMIGA_HOST=auto: find the agent by scanning, instead of a fixed address."""
+
+    def test_discover_agent_finds_the_fake_agent(self):
+        from amiga import discover_agent
+
+        host, searched = discover_agent(self.port, networks=["127.0.0.1"], timeout=1.0)
+        self.assertEqual(host, "127.0.0.1")
+        self.assertEqual(searched, ["127.0.0.1"])
+
+    def test_discover_agent_reports_nothing_on_an_empty_port(self):
+        from amiga import discover_agent
+
+        host, _ = discover_agent(free_port(), networks=["127.0.0.1"], timeout=1.0)
+        self.assertIsNone(host)
+
+    def test_auto_host_resolves_lazily_and_then_works(self):
+        ami = Amiga("auto", self.port, token=self.token, timeout=10, scan=["127.0.0.1"])
+        self.assertTrue(ami.auto)
+        self.assertEqual(ami.host, "")
+        self.assertIn("fake_agent", ami.ping())
+        self.assertEqual(ami.host, "127.0.0.1")
+
+    def test_auto_host_without_an_agent_is_unreachable_with_a_hint(self):
+        ami = Amiga("auto", free_port(), token=self.token, timeout=10, scan=["127.0.0.1"])
+        with self.assertRaises(AmigaUnreachable) as cm:
+            ami.ping()
+        self.assertIn("AMIGA_HOST=auto", str(cm.exception))
+
+    def test_scan_targets_expand_prefixes_and_keep_single_hosts(self):
+        from amiga import _scan_targets
+
+        self.assertEqual(len(_scan_targets(["10.1.2"])), 254)
+        self.assertEqual(len(_scan_targets(["10.1.2.0/24"])), 254)
+        self.assertEqual(_scan_targets(["10.1.2.42"]), ["10.1.2.42"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
