@@ -73,10 +73,13 @@ for 0.13.0 on 2026-09-07 because the browser was unavailable:
 
 ```sh
 for f in dist/amiagent-x.y.z.readme dist/amiagent-x.y.z.lha; do
-    curl --ftp-pasv --user "anonymous:thomas@amiga-imager.com" \
+    curl --user "anonymous:thomas@amiga-imager.com" \
          -T "$f" "ftp://main.aminet.net/new/$(basename "$f")"
 done
 ```
+
+(No `--ftp-pasv`: passive is curl's default, and curl 8.x no longer knows the
+flag — measured 2026-12-04 with the 0.17.0 upload.)
 
 Both files, `.readme` first. FTP `226` means the transfer completed; the
 directory itself lists empty, because it is a write-only drop box.
