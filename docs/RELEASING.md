@@ -29,6 +29,9 @@ python3 tools/mkicon/mkicon.py dist/stage/amiagent/amiagent.info tool \
     --tt "(TOKEN=put-your-secret-here)" \
     --tt "(PORT=7846)" \
     --tt "(VERBOSE)" \
+    --tt "(STARTDELAY=10)" \
+    --tt "(WAITNET=60)" \
+    --tt "(CX_PRIORITY=0)" \
     --tt "(DONOTWAIT)"
 ```
 
