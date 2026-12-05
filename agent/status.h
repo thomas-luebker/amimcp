@@ -33,7 +33,7 @@
 
 /* Bump when the struct layout changes. A reader that sees a version it does
  * not know must display "incompatible", not garbage. */
-#define AGENT_BOARD_VERSION 3
+#define AGENT_BOARD_VERSION 4
 
 #define AGS_IDLE   0   /* waiting for a connection */
 #define AGS_BUSY   1   /* answering a request right now */
@@ -62,6 +62,18 @@ struct agent_board {
      * unverifiable - any client can claim anything - so a reader should present
      * it as a claim, not a fact. Empty until a HELLO arrives. */
     char driver[40];
+
+    /* Version 4: machine leases (see PROTOCOL.md "Leases"). Read-only for
+     * everyone but the agent; to change anything, use the AMIAGENT ARexx port
+     * (PAUSE, RESUME, KICK) or the protocol. */
+    UWORD paused;                /* nonzero: every command is refused */
+    UWORD queue_len;             /* clients waiting for the lease */
+    UWORD lease_prio;            /* holder's effective priority */
+    UWORD pad0;
+    ULONG lease_left;            /* seconds until the holder's lease ends */
+    char lease_holder[32];       /* empty: nobody holds the machine */
+    char lease_note[48];         /* what the holder said it is doing */
+    char queue_text[160];        /* "name(prio) name(prio) ..." in arrival order */
 };
 
 #endif /* AMIMCP_STATUS_H */

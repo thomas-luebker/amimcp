@@ -133,9 +133,52 @@ TOOLS = [
                     "enum": ["auto", "text", "base64"],
                     "description": "How to return the bytes. 'auto' (default) picks text unless the file looks binary.",
                 },
+                "local_path": {
+                    "type": "string",
+                    "description": (
+                        "Save the file to this path on the Mac instead of returning it. "
+                        "Any size: it is read in 1 MiB pieces, so large WAVs, archives "
+                        "and disk images past the 16 MiB frame limit come down whole."
+                    ),
+                },
             },
             "required": ["path"],
         },
+    },
+    {
+        "name": "amiga_claim",
+        "description": (
+            "Take this Amiga for a while, or queue for it, when several agents share "
+            "it (amiagent 0.17+). While you hold the lease, other clients' commands "
+            "are refused with 'BUSY: ...'; when it ends (amiga_release, ttl, or idle "
+            "5 min while others wait) the next in the queue gets it — highest "
+            "priority first, then longest waiting. Call again to renew or to keep a "
+            "queue place (a waiter silent for 3 min is dropped). With wait>0 this "
+            "polls until the lease is granted. Priorities are capped by "
+            "ENV:amiagent.prio on the Amiga. If a command answers 'BUSY: ...', "
+            "someone else holds the machine: claim to queue, don't retry blindly."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ttl": {"type": "integer", "description": "Seconds you want it for (default 600, max 65535)."},
+                "prio": {"type": "integer", "description": "1-100, higher is more important. 0 (default) = your configured maximum."},
+                "note": {"type": "string", "description": "What you are doing, shown to others (max 47 chars)."},
+                "preempt": {"type": "boolean", "description": "Critical: take it from a LOWER-priority holder now. They are re-queued and told on their next request."},
+                "break_running": {"type": "boolean", "description": "With preempt: also Ctrl-C the holder's running shell command."},
+                "wait": {"type": "integer", "description": "Seconds to keep polling until granted (default 0: answer at once)."},
+            },
+        },
+    },
+    {
+        "name": "amiga_release",
+        "description": "Give the Amiga back (or leave its queue) so the next agent gets it. Always release when done.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "amiga_leases",
+        "description": "Who holds this Amiga, for how long, who is queued, and whether it is paused at the machine.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "amiga_write_file",
@@ -622,6 +665,13 @@ def tool_rexx_ports(ami: Amiga, args: dict) -> list[dict]:
 def tool_read_file(ami: Amiga, args: dict) -> list[dict]:
     path = args["path"]
     encoding = args.get("encoding", "auto")
+    if args.get("local_path"):
+        start = time.monotonic()
+        n = ami.download(path, args["local_path"])
+        secs = max(time.monotonic() - start, 0.001)
+        return [{"type": "text", "text":
+                 f"{path} — {n} bytes saved to {os.path.expanduser(args['local_path'])} "
+                 f"in {secs:.1f}s ({n / secs / 1024:.0f} KiB/s)."}]
     data = ami.read_file(path)
 
     if encoding == "auto":
@@ -773,6 +823,8 @@ def tool_screenshot(ami: Amiga, args: dict) -> list[dict]:
             shot = ami.screenshot(x=rx, y=ry, w=rw, h=rh, screen=screen)
             data = png.screenshot_png(shot)
             kind = "truecolor" if shot.palette is None else f"{len(shot.palette)}-colour"
+            if shot.mode:
+                kind = f"{shot.mode.upper()} decoded to " + ("truecolor" if shot.palette is None else kind)
             where = (f"Region {rx},{ry} {shot.width}x{shot.height} of screen {screen}"
                      if region else f"Frontmost screen: {shot.width}x{shot.height}")
             return [
@@ -839,6 +891,59 @@ def _qualifier_bits(names) -> int:
             )
         bits |= QUALIFIERS[key]
     return bits
+
+
+def _lease_text(kv: dict) -> str:
+    lines = []
+    if kv.get("state") == "granted":
+        lines.append(f"Granted ({kv.get('how', 'granted')}) to {kv.get('you', ami_client_name())} "
+                     f"at prio {kv.get('prio')} for {kv.get('ttl')}s.")
+    elif kv.get("state") == "queued":
+        lines.append(f"Queued: #{kv.get('pos')} at prio {kv.get('prio')}. "
+                     "Claim again within 3 min to keep the place.")
+    if kv.get("result"):
+        lines.append(f"Release: {kv['result']}.")
+    if kv.get("notice"):
+        lines.append(f"Notice: {kv['notice']}")
+    if kv.get("paused") == "1":
+        lines.append("The Amiga is PAUSED at the machine; nothing runs until it is resumed.")
+    if kv.get("holder"):
+        note = f" — {kv['holder_note']}" if kv.get("holder_note") else ""
+        lines.append(f"Holder: {kv['holder']} (prio {kv.get('holder_prio')}, "
+                     f"{kv.get('holder_left')}s left, idle {kv.get('holder_idle')}s){note}")
+    else:
+        lines.append("Holder: nobody.")
+    q = sorted((k for k in kv if k[:1] == "q" and k[1:].isdigit()), key=lambda k: int(k[1:]))
+    for k in q:
+        lines.append(f"  #{k[1:]} {kv[k]}")
+    if kv.get("your_prio_cap"):
+        lines.append(f"Your priority cap: {kv['your_prio_cap']}.")
+    return "\n".join(lines)
+
+
+def ami_client_name() -> str:
+    return os.environ.get("AMIGA_CLIENT", "")
+
+
+def tool_claim(ami: Amiga, args: dict) -> list[dict]:
+    wait = max(0, int(args.get("wait", 0)))
+    deadline = time.monotonic() + wait
+    while True:
+        kv = ami.claim(prio=int(args.get("prio", 0)), ttl=int(args.get("ttl", 600)),
+                       preempt=bool(args.get("preempt")),
+                       break_running=bool(args.get("break_running")),
+                       note=str(args.get("note", "")))
+        if kv.get("state") == "granted" or time.monotonic() >= deadline:
+            return [{"type": "text", "text": _lease_text(kv)}]
+        time.sleep(min(10.0, max(1.0, deadline - time.monotonic())))
+
+
+def tool_release(ami: Amiga, args: dict) -> list[dict]:
+    return [{"type": "text", "text": _lease_text(ami.release())}]
+
+
+def tool_leases(ami: Amiga, args: dict) -> list[dict]:
+    return [{"type": "text", "text": _lease_text(ami.leases())}]
 
 
 def tool_break(ami: Amiga, args: dict) -> list[dict]:
@@ -1022,6 +1127,9 @@ HANDLERS = {
     "amiga_type": tool_type,
     "amiga_key": tool_key,
     "amiga_read_file": tool_read_file,
+    "amiga_claim": tool_claim,
+    "amiga_release": tool_release,
+    "amiga_leases": tool_leases,
     "amiga_write_file": tool_write_file,
     "amiga_list_dir": tool_list_dir,
     "amiga_screenshot": tool_screenshot,
@@ -1200,7 +1308,25 @@ def build_client() -> Amiga:
         port=int(port),
         token=token,
         timeout=float(os.environ.get("AMIGA_TIMEOUT", "30")),
+        client=default_client_name(),
     )
+
+
+def default_client_name() -> str:
+    """The name this server uses for machine leases.
+
+    AMIGA_CLIENT if set; otherwise the working directory's name plus the
+    process id, e.g. "raytracer-4127". Each Claude session runs its own server,
+    so that is one name per session, and the project part is what a pattern
+    like "raytracer*" in the Amiga's ENV:amiagent.prio matches.
+    """
+    name = os.environ.get("AMIGA_CLIENT", "")
+    if not name:
+        base = os.path.basename(os.getcwd()) or "mcp"
+        base = "".join(c if c.isalnum() or c in "-_." else "-" for c in base)[:24]
+        name = f"{base}-{os.getpid()}"
+        os.environ["AMIGA_CLIENT"] = name
+    return name[:31]
 
 
 def probe(ami: Amiga) -> int:

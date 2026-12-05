@@ -66,7 +66,7 @@ class TestProtocolSync(unittest.TestCase):
     def test_command_codes_match(self):
         for name in ("PING", "EXEC", "GET", "PUT", "LIST", "INFO", "SHOT", "INPUT",
                      "BREAK", "SCREENS", "POINTER", "HASH", "AUTH",
-                     "ABANDON", "REBOOT", "GETRANGE", "PUTRANGE"):
+                     "ABANDON", "REBOOT", "GETRANGE", "PUTRANGE", "AS", "CLAIM", "RELEASE", "LEASES"):
             self.assertEqual(
                 self.c[f"CMD_{name}"],
                 getattr(amiga, f"CMD_{name}"),
@@ -102,6 +102,12 @@ class TestProtocolSync(unittest.TestCase):
                      "PUTRANGE"):
             self.assertIn(f"case CMD_{name}:", src, f"amiagent.c never handles CMD_{name}")
         self.assertIn("code == CMD_AUTH", src, "amiagent.c never handles CMD_AUTH")
+        for name in ("AS", "CLAIM", "RELEASE", "LEASES"):
+            self.assertIn(f"code == CMD_{name}", src, f"amiagent.c never handles CMD_{name}")
+
+    def test_claim_and_shot_flags_match(self):
+        for name in ("CLAIM_PREEMPT", "CLAIM_BREAK", "SHOTF_HAM", "SHOTF_EHB"):
+            self.assertEqual(self.c[name], getattr(amiga, name), f"{name} differs")
 
 
 if __name__ == "__main__":

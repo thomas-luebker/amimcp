@@ -56,6 +56,8 @@ typedef long ssize_t;
 #include <proto/graphics.h>
 #include <proto/keymap.h>
 #include <proto/icon.h>
+#include <proto/commodities.h>
+#include <libraries/commodities.h>
 #include <inline/cybergraphics.h>
 #include <proto/bsdsocket.h>
 #include <rexx/storage.h>
@@ -79,7 +81,7 @@ typedef long ssize_t;
  * "Version: ?" — which is what an icon-started agent looked like until now.
  * `used` keeps -Os from discarding a string nothing references. */
 static const char __attribute__((used)) verstag[] =
-    "$VER: amiagent " AMIAGENT_VERSION " (21.11.2026)";
+    "$VER: amiagent " AMIAGENT_VERSION " (4.12.2026)";
 
 #ifdef AMIAGENT_SSL
 #include <proto/amisslmaster.h>
@@ -848,14 +850,12 @@ static int do_reboot(int sock)
 /* Best effort: signal the child, and any CLI that appeared after it started —
  * that second part is what actually reaches the command, because System() runs
  * it in its own CLI process that we never get a pointer to. */
-static int do_break(int sock)
+/* Ctrl-C the running EXEC and anything it started. Returns how many
+ * processes were signalled. Shared by BREAK and a preempting CLAIM. */
+static ULONG break_job(void)
 {
     ULONG now[8];
     ULONG n, max, hit = 0;
-    char msg[160];
-
-    if (!g_job.busy) return send_err(sock, "no command is running");
-    if (g_job.done) { job_reap(); return send_resp(sock, ST_OK, NULL, 0); }
 
     Forbid();
     if (g_job.proc) { Signal(&g_job.proc->pr_Task, SIGBREAKF_CTRL_C); hit++; }
@@ -873,6 +873,18 @@ static int do_break(int sock)
     Permit();
 
     say("break: signalled %ld process(es)\n", (long)hit);
+    return hit;
+}
+
+static int do_break(int sock)
+{
+    ULONG hit;
+    char msg[160];
+
+    if (!g_job.busy) return send_err(sock, "no command is running");
+    if (g_job.done) { job_reap(); return send_resp(sock, ST_OK, NULL, 0); }
+
+    hit = break_job();
     sprintf(msg, "sent Ctrl-C to %lu process(es); the command may take a "
                  "moment to notice, and not every program obeys it.",
             (unsigned long)hit);
@@ -1890,6 +1902,18 @@ static int grab_chunky(int sock, struct Screen *scr,
     return 1;
 }
 
+/* HAM and EHB screens store something other than palette indices. Only a
+ * native chipset mode can be either: an RTG mode ID is a different numbering
+ * whose bits merely happen to overlap HAM_KEY, so those are left alone. */
+static UBYTE shot_mode_flags(struct Screen *scr, UWORD depth)
+{
+    ULONG mid = GetVPModeID(&scr->ViewPort);
+    if (mid == (ULONG)INVALID_ID || (mid >> 16) > 0x000AUL) return 0;
+    if ((mid & HAM_KEY) && (depth == 6 || depth == 8)) return SHOTF_HAM;
+    if ((mid & EXTRAHALFBRITE_KEY) && depth == 6) return SHOTF_EHB;
+    return 0;
+}
+
 /* Grab a screen, or a rectangle of one. Planar screens (depth <= 8) come back
  * as palette + chunky via ReadPixelArray8; RTG/truecolor goes through
  * cybergraphics. PNG encoding happens on the Mac — zlib has no business on a
@@ -1917,7 +1941,7 @@ static int do_shot(int sock, const UBYTE *body, ULONG len)
     palbytes = (ULONG)ncolors * 3UL;
 
     hdr[0] = SHOT_CHUNKY;
-    hdr[1] = 0;
+    hdr[1] = shot_mode_flags(scr, depth);
     put_be16(hdr + 2, w);
     put_be16(hdr + 4, h);
     put_be16(hdr + 6, ncolors);
@@ -3088,6 +3112,568 @@ static void task_list(const char *pat, char *out, size_t outsz)
 }
 
 /* Dispatch one port command. rc: 0 ok, 5 not found, 10 bad command/unusable. */
+/* ------------------------------------------------------------------ *
+ * Leases — taking turns on a shared machine
+ *
+ * Several clients (typically several Claude sessions, each with its own MCP
+ * server) used to negotiate among themselves who may use an Amiga and for how
+ * long. The agent is the one place every one of them passes through, so the
+ * arbitration lives here:
+ *
+ *   - a client names itself per connection (CMD_AS);
+ *   - CLAIM takes the machine, or a place in the queue, for a number of
+ *     seconds at a priority; claiming again renews or refreshes;
+ *   - while someone holds the lease, every other client's commands are refused
+ *     with "BUSY: ..." saying who holds it, for how long, and its queue place;
+ *   - when the lease ends (RELEASE, TTL, or idle while others wait) the best
+ *     waiter gets it: highest priority first, then longest waiting;
+ *   - a claim with CLAIM_PREEMPT takes the lease from a holder of LOWER
+ *     priority. The holder goes back to the head of its priority in the queue
+ *     and reads why on its next request — there is no way to push a message
+ *     to an MCP client, so "notify" means "tell it the next time it asks".
+ *
+ * Priorities are configured on the Amiga, in ENV:amiagent.prio (falling back
+ * to ENVARC:), one "pattern priority" per line, AmigaDOS patterns, first
+ * match wins. A configured name gets that priority (or less, if it asks for
+ * less); an unconfigured one is capped at LEASE_PRIO_DEFAULT. The file is read
+ * on every claim, so pushing a new one takes effect at once.
+ *
+ * Without any CLAIM the agent behaves exactly as before: no holder, nothing
+ * refused. Leases are cooperative between well-behaved clients, not a
+ * security boundary — the token is that.
+ * ------------------------------------------------------------------ */
+
+struct lease_ent {
+    char  name[LEASE_NAMELEN];
+    char  note[48];
+    UWORD prio;        /* effective priority */
+    ULONG ttl;         /* seconds asked for */
+    ULONG since;       /* holder: granted at; waiter: queued at (0 = preempted) */
+    ULONG seen;        /* last time this name asked for anything */
+};
+
+static struct lease_ent g_holder;           /* name[0] == 0: nobody holds it */
+static ULONG g_holder_until;
+static struct lease_ent g_queue[LEASE_QUEUE];
+static int   g_nqueue;
+static int   g_paused;                      /* Exchange "Disable" or ARexx PAUSE */
+static ULONG g_lease_idle  = 300;           /* holder silent this long + waiters -> lapse */
+static ULONG g_queue_stale = 180;           /* waiter silent this long -> dropped */
+
+#define LEASE_NOTICES 4
+static struct { char name[LEASE_NAMELEN]; char text[200]; } g_notice[LEASE_NOTICES];
+static int g_notice_next;
+
+static ULONG now_secs(void)
+{
+    struct DateStamp ds;
+    DateStamp(&ds);
+    return (ULONG)ds.ds_Days * 86400UL + (ULONG)ds.ds_Minute * 60UL +
+           (ULONG)ds.ds_Tick / TICKS_PER_SECOND;
+}
+
+/* Seconds since t, never "negative": the clock is wall time, and a machine
+ * that sets it by NTP at boot (the A2000) can step it backwards. */
+static ULONG age(ULONG now, ULONG t)
+{
+    return now > t ? now - t : 0;
+}
+
+static void hhmmss(ULONG t, char *out)
+{
+    t %= 86400UL;
+    sprintf(out, "%02lu:%02lu:%02lu", (unsigned long)(t / 3600),
+            (unsigned long)(t / 60 % 60), (unsigned long)(t % 60));
+}
+
+/* Copy a wire string into a fixed field, printable ASCII only. */
+static void clean_copy(char *dst, ULONG dstsz, const UBYTE *src, ULONG n)
+{
+    ULONG i;
+    if (n > dstsz - 1) n = dstsz - 1;
+    for (i = 0; i < n; i++) {
+        UBYTE c = src[i];
+        dst[i] = (c < 32 || c > 126) ? '_' : (char)c;
+    }
+    dst[n] = '\0';
+}
+
+static void notice_set(const char *name, const char *text)
+{
+    int i;
+    for (i = 0; i < LEASE_NOTICES; i++)
+        if (ci_eq(g_notice[i].name, name)) break;
+    if (i == LEASE_NOTICES) { i = g_notice_next; g_notice_next = (g_notice_next + 1) % LEASE_NOTICES; }
+    strncpy(g_notice[i].name, name, LEASE_NAMELEN - 1);
+    g_notice[i].name[LEASE_NAMELEN - 1] = '\0';
+    strncpy(g_notice[i].text, text, sizeof g_notice[i].text - 1);
+    g_notice[i].text[sizeof g_notice[i].text - 1] = '\0';
+}
+
+/* Hand over (and forget) the notice for `name`, if any. */
+static int notice_take(const char *name, char *out, ULONG outsz)
+{
+    int i;
+    if (!name[0]) return 0;
+    for (i = 0; i < LEASE_NOTICES; i++) {
+        if (g_notice[i].name[0] && ci_eq(g_notice[i].name, name)) {
+            strncpy(out, g_notice[i].text, outsz - 1);
+            out[outsz - 1] = '\0';
+            g_notice[i].name[0] = '\0';
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Configured priority for `name`, or -1. "pattern prio" per line, # comments. */
+static int prio_config(const char *name)
+{
+    static const char *const files[] = { "ENV:amiagent.prio", "ENVARC:amiagent.prio" };
+    char line[128], tok[64];
+    UBYTE pat[132];
+    int f, found = -1;
+
+    for (f = 0; f < 2; f++) {
+        BPTR fh = Open((STRPTR)files[f], MODE_OLDFILE);
+        if (!fh) continue;
+        while (found < 0 && FGets(fh, (STRPTR)line, sizeof line)) {
+            char *p = line, *q;
+            int n;
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p || *p == '#' || *p == ';' || *p == '\n') continue;
+            q = p;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\n') q++;
+            n = (int)(q - p);
+            if (n <= 0 || 2 * n >= (int)sizeof tok) continue;
+            /* "*" is only an AmigaDOS wildcard when the WildStar flag is set,
+             * which it usually is not; "raytracer*" is what anyone writes, so
+             * read it as "raytracer#?". */
+            {
+                int k, o = 0;
+                for (k = 0; k < n; k++) {
+                    if (p[k] == '*') { tok[o++] = '#'; tok[o++] = '?'; }
+                    else tok[o++] = p[k];
+                }
+                tok[o] = '\0';
+            }
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q < '0' || *q > '9') continue;
+            if (ParsePatternNoCase((STRPTR)tok, pat, sizeof pat) < 0) continue;
+            if (MatchPatternNoCase(pat, (STRPTR)name)) {
+                found = atoi(q);
+                if (found > 100) found = 100;
+            }
+        }
+        Close(fh);
+        /* The first file that exists is the configuration, matching or not:
+         * ENV: is the live copy, and a stale ENVARC: must not override it. */
+        break;
+    }
+    return found;
+}
+
+static UWORD prio_effective(const char *name, UWORD asked)
+{
+    int cfg = prio_config(name);
+    int cap = cfg >= 0 ? cfg : LEASE_PRIO_DEFAULT;
+    if (asked == 0 || asked > cap) return (UWORD)cap;
+    return asked;
+}
+
+static int queue_find(const char *name)
+{
+    int i;
+    for (i = 0; i < g_nqueue; i++)
+        if (ci_eq(g_queue[i].name, name)) return i;
+    return -1;
+}
+
+static void queue_remove(int i)
+{
+    if (i < 0 || i >= g_nqueue) return;
+    memmove(&g_queue[i], &g_queue[i + 1], (g_nqueue - i - 1) * sizeof g_queue[0]);
+    g_nqueue--;
+}
+
+/* Does waiter a go before waiter b? Higher priority, then longer waiting. */
+static int queue_before(const struct lease_ent *a, const struct lease_ent *b)
+{
+    if (a->prio != b->prio) return a->prio > b->prio;
+    return a->since < b->since;
+}
+
+/* 1-based place of queue entry i. */
+static int queue_pos(int i)
+{
+    int j, pos = 1;
+    for (j = 0; j < g_nqueue; j++)
+        if (j != i && queue_before(&g_queue[j], &g_queue[i])) pos++;
+    return pos;
+}
+
+static void lease_board(ULONG now)
+{
+    int i;
+    char *q;
+    ObtainSemaphore(&g_board.sem);
+    g_board.paused = (UWORD)g_paused;
+    g_board.queue_len = (UWORD)g_nqueue;
+    strcpy(g_board.lease_holder, g_holder.name);
+    g_board.lease_prio = g_holder.name[0] ? g_holder.prio : 0;
+    g_board.lease_left = (g_holder.name[0] && g_holder_until > now) ? g_holder_until - now : 0;
+    strcpy(g_board.lease_note, g_holder.note);
+    q = g_board.queue_text;
+    q[0] = '\0';
+    for (i = 0; i < g_nqueue; i++) {
+        char one[48];
+        sprintf(one, "%s%s(%u)", i ? " " : "", g_queue[i].name, (unsigned)g_queue[i].prio);
+        if (strlen(q) + strlen(one) >= sizeof g_board.queue_text) break;
+        strcat(q, one);
+    }
+    ReleaseSemaphore(&g_board.sem);
+}
+
+/* Give the lease to the best live waiter, or to nobody. */
+static void lease_promote(ULONG now)
+{
+    int i, best = -1;
+
+    for (i = 0; i < g_nqueue; ) {
+        if (age(now, g_queue[i].seen) > g_queue_stale) {
+            say("lease: dropping stale waiter %s\n", g_queue[i].name);
+            queue_remove(i);
+            continue;
+        }
+        if (best < 0 || queue_before(&g_queue[i], &g_queue[best])) best = i;
+        i++;
+    }
+    memset(&g_holder, 0, sizeof g_holder);
+    g_holder_until = 0;
+    if (best >= 0) {
+        char t[12], msg[120];
+        g_holder = g_queue[best];
+        queue_remove(best);
+        g_holder.since = now;
+        g_holder.seen = now;     /* grace: it has g_lease_idle to show up */
+        g_holder_until = now + g_holder.ttl;
+        hhmmss(now, t);
+        sprintf(msg, "lease granted from the queue at %s, for %lus", t,
+                (unsigned long)g_holder.ttl);
+        notice_set(g_holder.name, msg);
+        say("lease: %s now holds the machine\n", g_holder.name);
+    }
+}
+
+/* Expire and lapse. Called from the main loop's tick and before every
+ * request, so nothing depends on a client coming back. */
+static void lease_tick(void)
+{
+    ULONG now = now_secs();
+    if (g_holder.name[0]) {
+        char msg[160], t[12];
+        hhmmss(now, t);
+        if (now >= g_holder_until) {
+            sprintf(msg, "your lease ran out at %s (ttl %lus); claim again to queue",
+                    t, (unsigned long)g_holder.ttl);
+            notice_set(g_holder.name, msg);
+            lease_promote(now);
+        } else if (g_nqueue && age(now, g_holder.seen) > g_lease_idle) {
+            sprintf(msg, "your lease lapsed at %s: idle for %lus while others waited",
+                    t, (unsigned long)(age(now, g_holder.seen)));
+            notice_set(g_holder.name, msg);
+            lease_promote(now);
+        }
+    } else if (g_nqueue) {
+        lease_promote(now);
+    }
+    lease_board(now);
+}
+
+static void lease_seen(const char *who)
+{
+    ULONG now = now_secs();
+    int i;
+    if (!who[0]) return;
+    if (g_holder.name[0] && ci_eq(g_holder.name, who)) g_holder.seen = now;
+    else if ((i = queue_find(who)) >= 0) g_queue[i].seen = now;
+}
+
+/* Format the "where things stand" lines shared by CLAIM, RELEASE, LEASES. */
+static ULONG lease_status(char *out, ULONG outsz, const char *who)
+{
+    ULONG now = now_secs(), n;
+    int i;
+    char *p = out;
+
+    n = sprintf(p, "paused=%d\n", g_paused); p += n;
+    if (g_holder.name[0]) {
+        n = sprintf(p, "holder=%s\nholder_prio=%u\nholder_left=%lu\nholder_idle=%lu\nholder_note=%s\n",
+                    g_holder.name, (unsigned)g_holder.prio,
+                    (unsigned long)(g_holder_until > now ? g_holder_until - now : 0),
+                    (unsigned long)(age(now, g_holder.seen)), g_holder.note);
+        p += n;
+    } else {
+        n = sprintf(p, "holder=\n"); p += n;
+    }
+    n = sprintf(p, "queue=%d\n", g_nqueue); p += n;
+    for (i = 0; i < g_nqueue && (ULONG)(p - out) + 160 < outsz; i++) {
+        n = sprintf(p, "q%d=%s prio=%u waited=%lu note=%s\n", queue_pos(i),
+                    g_queue[i].name, (unsigned)g_queue[i].prio,
+                    (unsigned long)(g_queue[i].since ? age(now, g_queue[i].since) : 0),
+                    g_queue[i].note);
+        p += n;
+    }
+    if (who && who[0]) {
+        n = sprintf(p, "you=%s\nyour_prio_cap=%u\n", who, (unsigned)prio_effective(who, 0));
+        p += n;
+    }
+    return (ULONG)(p - out);
+}
+
+static int do_claim(int sock, const char *who, const UBYTE *body, ULONG len)
+{
+    char out[2048], note[48], t[12], msg[200];
+    UBYTE asked, flags;
+    ULONG ttl, now, n;
+    UWORD prio;
+    int i, state_granted = 0, pos = 0;
+    const char *how = "";
+
+    if (!who[0]) return send_err(sock, "CLAIM needs a client name: send AS first");
+    if (len < 4) return send_err(sock, "CLAIM needs u8 prio, u8 flags, u16 ttl");
+    asked = body[0];
+    flags = body[1];
+    ttl = ((ULONG)body[2] << 8) | body[3];
+    if (ttl == 0) ttl = 600;
+    clean_copy(note, sizeof note, body + 4, len - 4);
+    prio = prio_effective(who, asked);
+
+    lease_tick();
+    now = now_secs();
+
+    if (!g_holder.name[0]) {
+        if ((i = queue_find(who)) >= 0) queue_remove(i);
+        how = "granted";
+    } else if (ci_eq(g_holder.name, who)) {
+        how = "renewed";
+    } else if ((flags & CLAIM_PREEMPT) && prio > g_holder.prio) {
+        ULONG hit = 0;
+        if (g_nqueue >= LEASE_QUEUE) queue_remove(g_nqueue - 1);
+        /* The old holder keeps the time it had left and jumps its priority
+         * class in the queue (since = 0). */
+        g_queue[g_nqueue] = g_holder;
+        g_queue[g_nqueue].ttl = g_holder_until > now ? g_holder_until - now : 60;
+        if (g_queue[g_nqueue].ttl < 60) g_queue[g_nqueue].ttl = 60;
+        g_queue[g_nqueue].since = 0;
+        g_queue[g_nqueue].seen = now;
+        g_nqueue++;
+        if ((flags & CLAIM_BREAK) && g_job.busy && !g_job.done) hit = break_job();
+        hhmmss(now, t);
+        sprintf(msg, "preempted at %s by %s (prio %u > %u)%s%s%s; you are back in the "
+                     "queue and get the machine again when it is free",
+                t, who, (unsigned)prio, (unsigned)g_holder.prio,
+                note[0] ? ": " : "", note,
+                hit ? "; your running command was sent Ctrl-C" : "");
+        notice_set(g_holder.name, msg);
+        say("lease: %s preempted %s\n", who, g_holder.name);
+        if ((i = queue_find(who)) >= 0) queue_remove(i);
+        memset(&g_holder, 0, sizeof g_holder);
+        how = "preempted";
+    }
+
+    if (*how) {
+        if (!ci_eq(how, "renewed")) {
+            strncpy(g_holder.name, who, LEASE_NAMELEN - 1);
+            g_holder.since = now;
+        }
+        g_holder.prio = prio;
+        g_holder.ttl = ttl;
+        g_holder.seen = now;
+        strcpy(g_holder.note, note);
+        g_holder_until = now + ttl;
+        state_granted = 1;
+    } else {
+        if ((i = queue_find(who)) < 0) {
+            if (g_nqueue >= LEASE_QUEUE) return send_err(sock, "BUSY: the queue is full");
+            i = g_nqueue++;
+            memset(&g_queue[i], 0, sizeof g_queue[i]);
+            strncpy(g_queue[i].name, who, LEASE_NAMELEN - 1);
+            g_queue[i].since = now;
+        }
+        g_queue[i].prio = prio;
+        g_queue[i].ttl = ttl;
+        g_queue[i].seen = now;
+        strcpy(g_queue[i].note, note);
+        pos = queue_pos(i);
+    }
+    lease_board(now);
+
+    if (state_granted)
+        n = sprintf(out, "state=granted\nhow=%s\nprio=%u\nttl=%lu\n", how,
+                    (unsigned)prio, (unsigned long)ttl);
+    else
+        n = sprintf(out, "state=queued\npos=%d\nprio=%u\n", pos, (unsigned)prio);
+    if (notice_take(who, msg, sizeof msg) && !ci_eq(how, "granted"))
+        n += sprintf(out + n, "notice=%s\n", msg);
+    n += lease_status(out + n, sizeof out - n, who);
+    return send_resp(sock, ST_OK, out, n);
+}
+
+static int do_release(int sock, const char *who)
+{
+    char out[2048];
+    ULONG n;
+    int i;
+    const char *what;
+
+    if (!who[0]) return send_err(sock, "RELEASE needs a client name: send AS first");
+    lease_tick();
+    if (g_holder.name[0] && ci_eq(g_holder.name, who)) {
+        lease_promote(now_secs());
+        what = "released";
+    } else if ((i = queue_find(who)) >= 0) {
+        queue_remove(i);
+        what = "left the queue";
+    } else {
+        what = "nothing held";
+    }
+    lease_board(now_secs());
+    n = sprintf(out, "result=%s\n", what);
+    n += lease_status(out + n, sizeof out - n, who);
+    return send_resp(sock, ST_OK, out, n);
+}
+
+static int do_leases(int sock, const char *who)
+{
+    char out[2048];
+    ULONG n;
+    lease_tick();
+    n = lease_status(out, sizeof out, who);
+    return send_resp(sock, ST_OK, out, n);
+}
+
+/* May `who` run a command right now? If not, the refusal has gone out. */
+static int lease_gate(int sock, const char *who)
+{
+    char msg[512], notice[200];
+    ULONG now;
+    int i, n = 0;
+
+    lease_tick();
+    lease_seen(who);
+    now = now_secs();
+
+    if (g_paused) {
+        send_err(sock, "BUSY: this Amiga is paused at the machine "
+                       "(Exchange: amiagent Disabled, or ARexx PAUSE)");
+        return 0;
+    }
+    if (!g_holder.name[0] || (who[0] && ci_eq(g_holder.name, who))) return 1;
+
+    if (notice_take(who, notice, sizeof notice))
+        n = sprintf(msg, "BUSY: %s. ", notice);
+    else
+        n = sprintf(msg, "BUSY: ");
+    n += sprintf(msg + n, "%s holds this Amiga (prio %u, %lus left%s%s)",
+                 g_holder.name, (unsigned)g_holder.prio,
+                 (unsigned long)(g_holder_until > now ? g_holder_until - now : 0),
+                 g_holder.note[0] ? ": " : "", g_holder.note);
+    if (!who[0])
+        sprintf(msg + n, ". This client sent no name (AS); set one to queue.");
+    else if ((i = queue_find(who)) >= 0)
+        sprintf(msg + n, ". You are #%d in the queue; claim again to keep your place.",
+                queue_pos(i));
+    else
+        sprintf(msg + n, ". You are not queued: CLAIM to queue.");
+    send_err(sock, msg);
+    return 0;
+}
+
+static void lease_pause(int on)
+{
+    g_paused = on;
+    say("lease: %s\n", on ? "paused" : "resumed");
+    lease_board(now_secs());
+}
+
+/* ------------------------------------------------------------------ *
+ * Commodity
+ *
+ * amiagent shows up in Exchange like any other commodity. Disable pauses it
+ * (every command is refused with BUSY until Enable), Remove stops it. There is
+ * no window, so Show/Hide are not offered. Being a commodity also gives a
+ * Workbench start the standard CX_PRIORITY tool type. A second instance (a
+ * spare on another port) finds the name taken and simply runs without one.
+ * ------------------------------------------------------------------ */
+
+struct Library *CxBase = NULL;
+static struct MsgPort *g_cxport = NULL;
+static CxObj *g_broker = NULL;
+
+static int cx_open(int pri)
+{
+    struct NewBroker nb;
+
+    CxBase = OpenLibrary((STRPTR)"commodities.library", 37);
+    if (!CxBase) return 0;
+    g_cxport = CreateMsgPort();
+    if (!g_cxport) { CloseLibrary(CxBase); CxBase = NULL; return 0; }
+
+    memset(&nb, 0, sizeof nb);
+    nb.nb_Version = NB_VERSION;
+    nb.nb_Name    = (STRPTR)"amiagent";
+    nb.nb_Title   = (STRPTR)"amiagent " AMIAGENT_VERSION;
+    nb.nb_Descr   = (STRPTR)"Remote control; Disable = pause";
+    nb.nb_Unique  = NBU_UNIQUE | NBU_NOTIFY;
+    nb.nb_Flags   = 0;
+    nb.nb_Pri     = (BYTE)pri;
+    nb.nb_Port    = g_cxport;
+
+    g_broker = CxBroker(&nb, NULL);
+    if (!g_broker) {
+        DeleteMsgPort(g_cxport); g_cxport = NULL;
+        CloseLibrary(CxBase); CxBase = NULL;
+        return 0;
+    }
+    ActivateCxObj(g_broker, 1);
+    return 1;
+}
+
+/* Keep Exchange's Active/Inactive in step with a pause made elsewhere. */
+static void cx_sync(void)
+{
+    if (g_broker) ActivateCxObj(g_broker, g_paused ? 0 : 1);
+}
+
+static void cx_drain(void)
+{
+    CxMsg *m;
+    if (!g_cxport) return;
+    while ((m = (CxMsg *)GetMsg(g_cxport))) {
+        ULONG type = CxMsgType(m), id = CxMsgID(m);
+        ReplyMsg((struct Message *)m);
+        if (type != CXM_COMMAND) continue;
+        switch (id) {
+        case CXCMD_DISABLE: lease_pause(1); cx_sync(); break;
+        case CXCMD_ENABLE:  lease_pause(0); cx_sync(); break;
+        case CXCMD_KILL:    g_stop = 1; break;
+        default: break;     /* UNIQUE: someone started a second copy - ignore */
+        }
+    }
+}
+
+static void cx_close(void)
+{
+    struct Message *m;
+    if (g_broker) { DeleteCxObjAll(g_broker); g_broker = NULL; }
+    if (g_cxport) {
+        while ((m = GetMsg(g_cxport))) ReplyMsg(m);
+        DeleteMsgPort(g_cxport); g_cxport = NULL;
+    }
+    if (CxBase) { CloseLibrary(CxBase); CxBase = NULL; }
+}
+
 static LONG rexxhost_do(const char *line, char *res, size_t ressz)
 {
     char buf[512], *verb, *arg;
@@ -3161,6 +3747,35 @@ static LONG rexxhost_do(const char *line, char *res, size_t ressz)
         res[ressz - 1] = '\0';
         return 0;
     }
+    if (ci_eq(verb, "PAUSE") || ci_eq(verb, "RESUME")) {
+        lease_pause(ci_eq(verb, "PAUSE"));
+        cx_sync();
+        strncpy(res, g_paused ? "paused" : "running", ressz - 1);
+        res[ressz - 1] = '\0';
+        return 0;
+    }
+    if (ci_eq(verb, "LEASES")) {
+        char tmp[2048];
+        ULONG n;
+        lease_tick();
+        n = lease_status(tmp, sizeof tmp, NULL);
+        if (n >= ressz) n = ressz - 1;
+        memcpy(res, tmp, n);
+        res[n] = '\0';
+        return 0;
+    }
+    if (ci_eq(verb, "KICK")) {
+        /* Take the lease away from its holder, by hand at the machine. */
+        char msg[80];
+        if (!g_holder.name[0]) return 5;
+        sprintf(msg, "your lease was ended at the Amiga (KICK)");
+        notice_set(g_holder.name, msg);
+        strncpy(res, g_holder.name, ressz - 1);
+        res[ressz - 1] = '\0';
+        lease_promote(now_secs());
+        lease_board(now_secs());
+        return 0;
+    }
     if (ci_eq(verb, "VERSION")) {
         strncpy(res, "amiagent " AMIAGENT_VERSION, ressz - 1);
         res[ressz - 1] = '\0';
@@ -3168,8 +3783,8 @@ static LONG rexxhost_do(const char *line, char *res, size_t ressz)
     }
     if (ci_eq(verb, "HELP")) {
         strncpy(res, "ACTIVATEWINDOW pat | ENTERTEXT text (<enter>,<ctrl c>,...) | "
-                     "KEY name | TASKPRI name pri | TASKLIST [pat] | QUIT | "
-                     "VERSION | HELP",
+                     "KEY name | TASKPRI name pri | TASKLIST [pat] | PAUSE | RESUME | "
+                     "LEASES | KICK | QUIT | VERSION | HELP",
                 ressz - 1);
         res[ressz - 1] = '\0';
         return 0;
@@ -3183,7 +3798,7 @@ static void rexxhost_drain(void)
 
     if (!g_rexxhost) return;
     while ((rm = (struct RexxMsg *)GetMsg(g_rexxhost))) {
-        char res[512];   /* TASKLIST needs room; the rest stays small */
+        char res[1024];  /* TASKLIST and LEASES need room; the rest stays small */
         const char *cmd = (const char *)rm->rm_Args[0];
         LONG rc = cmd ? rexxhost_do(cmd, res, sizeof res) : 10;
 
@@ -3278,6 +3893,9 @@ static const char *cmd_name(UBYTE code)
     case CMD_ABANDON:   return "ABANDON";
     case CMD_REBOOT:    return "REBOOT";
     case CMD_PUTRANGE:  return "PUTRANGE";
+    case CMD_CLAIM:     return "CLAIM";
+    case CMD_RELEASE:   return "RELEASE";
+    case CMD_LEASES:    return "LEASES";
     default:          return "?";
     }
 }
@@ -3388,7 +4006,9 @@ static void serve(int sock, const char *client)
     UBYTE code;
     ULONG len, got;
     int authed = !g_have_token;
+    char who[LEASE_NAMELEN];
 
+    who[0] = '\0';
     body = (UBYTE *)AllocVec(IOBUF, MEMF_ANY);
     if (!body) { send_err(sock, "out of memory"); return; }
 
@@ -3422,6 +4042,25 @@ static void serve(int sock, const char *client)
             send_err(sock, "payload larger than the 8 KiB command limit");
             break;
         }
+
+        /* The client's name for leases: a preamble like AUTH, so every
+         * command can be checked against the holder without changing the
+         * shape of any existing request. */
+        if (code == CMD_AS) {
+            if (got != len || got == 0) { send_err(sock, "AS needs a name"); break; }
+            clean_copy(who, sizeof who, body, got);
+            send_resp(sock, ST_OK, NULL, 0);
+            continue;
+        }
+
+        /* Lease and pause bookkeeping. PING, INFO and the lease commands are
+         * always answered, so a waiting client can see what it waits for. */
+        if (code == CMD_CLAIM)   { lease_seen(who); do_claim(sock, who, body, got); break; }
+        if (code == CMD_RELEASE) { do_release(sock, who); break; }
+        if (code == CMD_LEASES)  { lease_seen(who); do_leases(sock, who); break; }
+        if (code != CMD_PING && code != CMD_INFO && code != CMD_HELLO &&
+            !lease_gate(sock, who))
+            break;
 
         /* An informational client label for the status board. Handled before
          * board_begin so it does not overwrite the activity line with itself -
@@ -3621,7 +4260,8 @@ static void serve_tls(int sock, const char *client)
  * Entry point
  * ------------------------------------------------------------------ */
 
-static const char *TEMPLATE = "PORT/N,TLSPORT/N,TOKEN/K,QUIET/S,VERBOSE/S";
+static const char *TEMPLATE = "PORT/N,TLSPORT/N,TOKEN/K,QUIET/S,VERBOSE/S,"
+                              "STARTDELAY/N/K,WAITNET/N/K,CX_PRIORITY/N/K";
 
 struct args {
     LONG *port;
@@ -3629,7 +4269,17 @@ struct args {
     STRPTR token;
     LONG quiet;      /* accepted and ignored: quiet is now the default */
     LONG verbose;
+    LONG *startdelay;
+    LONG *waitnet;
+    LONG *cxpri;
 };
+
+/* Start-up timing, from the same Shell arguments or tool types as the rest.
+ * STARTDELAY sleeps before anything else - for a WBStartup or User-Startup
+ * start that should let the machine settle after a reset. WAITNET keeps
+ * retrying bsdsocket.library for that many seconds instead of giving up at
+ * once, for stacks that come up after the agent is launched. */
+static int g_startdelay = 0, g_waitnet = 0, g_cxpri = 0;
 
 /* A tool type without a value ("VERBOSE") is on; one that says NO, OFF, FALSE
  * or 0 is off. MatchToolValue does the case-insensitive, |-separated compare
@@ -3681,10 +4331,24 @@ static void wb_tooltypes(struct WBStartup *wbs, int *port, int *tlsport)
             if (n > 0 && n < 65536) *tlsport = n;
         }
         /* QUIET is the default, so it only has to undo a VERBOSE above it. */
+        if ((v = FindToolType(tt, (STRPTR)"STARTDELAY")) != NULL && v[0]) g_startdelay = atoi((const char *)v);
+        if ((v = FindToolType(tt, (STRPTR)"WAITNET")) != NULL && v[0]) g_waitnet = atoi((const char *)v);
+        if ((v = FindToolType(tt, (STRPTR)"CX_PRIORITY")) != NULL && v[0]) g_cxpri = atoi((const char *)v);
         if ((v = FindToolType(tt, (STRPTR)"VERBOSE")) != NULL && tt_flag(v)) g_quiet = 0;
         if ((v = FindToolType(tt, (STRPTR)"QUIET")) != NULL && tt_flag(v)) g_quiet = 1;
     }
     FreeDiskObject(dob);
+}
+
+/* Sleep in one-second steps so Ctrl-C still stops a delayed start.
+ * Returns 0 if it was interrupted. */
+static int sleep_breakable(int secs)
+{
+    while (secs-- > 0) {
+        if (SetSignal(0, SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) return 0;
+        Delay(TICKS_PER_SECOND);
+    }
+    return 1;
 }
 
 int main(void)
@@ -3757,6 +4421,9 @@ int main(void)
         if (a.port) port = (int)*a.port;
         if (a.tlsport) tlsport = (int)*a.tlsport;
         if (a.verbose) g_quiet = 0;
+        if (a.startdelay) g_startdelay = (int)*a.startdelay;
+        if (a.waitnet) g_waitnet = (int)*a.waitnet;
+        if (a.cxpri) g_cxpri = (int)*a.cxpri;
         if (a.token) {
             strncpy(g_token, (const char *)a.token, sizeof g_token - 1);
             g_token[sizeof g_token - 1] = '\0';
@@ -3768,9 +4435,27 @@ int main(void)
     if (tlsport <= 0) tlsport = port + 1;   /* default: plain port + 1 */
 #endif
 
+    if (g_startdelay > 0) {
+        note("amiagent %s: waiting %d s before starting (STARTDELAY)\n",
+             AMIAGENT_VERSION, g_startdelay);
+        if (!sleep_breakable(g_startdelay)) { rc = RETURN_WARN; goto out; }
+    }
+
     SocketBase = OpenLibrary((STRPTR)"bsdsocket.library", 4);
+    if (!SocketBase && g_waitnet > 0) {
+        int waited = 0;
+        note("amiagent %s: no TCP/IP stack yet, waiting up to %d s (WAITNET)\n",
+             AMIAGENT_VERSION, g_waitnet);
+        while (!SocketBase && waited < g_waitnet) {
+            if (!sleep_breakable(1)) { rc = RETURN_WARN; goto out; }
+            waited++;
+            SocketBase = OpenLibrary((STRPTR)"bsdsocket.library", 4);
+        }
+    }
     if (!SocketBase) {
-        fail("amiagent: no bsdsocket.library - start your TCP/IP stack first.");
+        fail(g_waitnet > 0
+             ? "amiagent: no bsdsocket.library after waiting - is the TCP/IP stack starting?"
+             : "amiagent: no bsdsocket.library - start your TCP/IP stack first, or give WAITNET=<seconds>.");
         rc = RETURN_FAIL; goto out;
     }
 
@@ -3806,6 +4491,10 @@ int main(void)
      * to start. Per-request chatter is what VERBOSE controls. */
 
     board_open((UWORD)port);
+
+    if (cx_open(g_cxpri))
+        note("amiagent %s: commodity in Exchange (Disable pauses it)\n", AMIAGENT_VERSION);
+    lease_board(now_secs());
 
     if (rexxhost_open())
         note("amiagent %s: local ARexx port \"AMIAGENT\" ready\n", AMIAGENT_VERSION);
@@ -3860,7 +4549,8 @@ int main(void)
         fd_set rd;
         struct timeval tv;
         ULONG portsig = g_rexxhost ? (1UL << g_rexxhost->mp_SigBit) : 0;
-        ULONG sigs = SIGBREAKF_CTRL_C | portsig;
+        ULONG cxsig = g_cxport ? (1UL << g_cxport->mp_SigBit) : 0;
+        ULONG sigs = SIGBREAKF_CTRL_C | portsig | cxsig;
         long n;
 
         FD_ZERO(&rd);
@@ -3879,8 +4569,9 @@ int main(void)
 
         if (sigs & SIGBREAKF_CTRL_C) { say("\namiagent: stopping.\n"); break; }
         if (portsig && (sigs & portsig)) rexxhost_drain();
-        if (g_stop) { note("amiagent: stopping (ARexx QUIT).\n"); break; }
-        if (n <= 0) { board_poll_job(); continue; }
+        if (cxsig && (sigs & cxsig)) cx_drain();
+        if (g_stop) { note("amiagent: stopping (ARexx QUIT or Exchange Remove).\n"); break; }
+        if (n <= 0) { board_poll_job(); lease_tick(); continue; }
 
         if (FD_ISSET(listener, &rd)) {
             calen = sizeof ca;
@@ -3905,6 +4596,7 @@ int main(void)
     board_close();
 
 out:
+    cx_close();
     rexxhost_close();
     input_close();
     if (CyberGfxBase) CloseLibrary(CyberGfxBase);

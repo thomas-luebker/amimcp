@@ -49,6 +49,14 @@ CMD_PUTRANGE = 0x19
 CMD_UIACT = 0x0E
 CMD_MENUS = 0x0F
 CMD_AUTH = 0x10
+CMD_AS = 0x1A
+CMD_CLAIM = 0x1B
+CMD_RELEASE = 0x1C
+CMD_LEASES = 0x1D
+
+# CMD_CLAIM flags (agent/proto.h)
+CLAIM_PREEMPT = 0x01
+CLAIM_BREAK = 0x02
 
 # CMD_INPUT ops (see agent/proto.h)
 IN_MOVE = 1
@@ -100,6 +108,11 @@ ST_AUTH = 0x02
 
 SHOT_CHUNKY = 1
 SHOT_RGB24 = 2
+SHOTF_HAM = 0x01
+SHOTF_EHB = 0x02
+
+# Download piece size for files read in GETRANGE pieces.
+DOWNLOAD_CHUNK = 1024 * 1024
 
 
 class AmigaError(Exception):
@@ -108,6 +121,10 @@ class AmigaError(Exception):
 
 class AmigaUnreachable(Exception):
     """We could not get a well-formed answer out of the agent at all."""
+
+
+class _NoAS(Exception):
+    """Internal: the agent predates CMD_AS."""
 
 
 @dataclass
@@ -128,6 +145,60 @@ class Screenshot:
     height: int
     palette: list[tuple[int, int, int]] | None
     pixels: bytes
+    mode: str = ""      # "ham6", "ham8" or "ehb" when decoded from one of those
+
+
+def decode_ham(width: int, height: int, palette: list[tuple[int, int, int]],
+               pixels: bytes, depth: int) -> bytes:
+    """HAM6/HAM8 indices to RGB24.
+
+    The top two bits of each pixel say what the rest means: 00 a base palette
+    colour, 01 modify blue, 10 modify red, 11 modify green, keeping the other
+    two components from the pixel to the left. Every line starts from colour 0.
+    HAM6 has 4 data bits (scaled to 8 by repeating the nibble); HAM8 has 6,
+    which replace the top 6 bits of the component.
+    """
+    data_bits = depth - 2
+    dmask = (1 << data_bits) - 1
+    base = [palette[i] if i < len(palette) else (0, 0, 0) for i in range(1 << data_bits)]
+    out = bytearray(width * height * 3)
+    o = 0
+    for y in range(height):
+        r, g, b = base[0]
+        row = pixels[y * width:(y + 1) * width]
+        for p in row:
+            ctl = (p >> data_bits) & 3
+            v = p & dmask
+            if ctl == 0:
+                r, g, b = base[v]
+            else:
+                if depth == 6:
+                    v = v * 17
+                if ctl == 1:
+                    b = v if depth == 6 else (v << 2) | (b & 3)
+                elif ctl == 2:
+                    r = v if depth == 6 else (v << 2) | (r & 3)
+                else:
+                    g = v if depth == 6 else (v << 2) | (g & 3)
+            out[o] = r; out[o + 1] = g; out[o + 2] = b
+            o += 3
+    return bytes(out)
+
+
+def ehb_palette(palette: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
+    """Extra Half-Brite: colours 32-63 are 0-31 at half brightness."""
+    first = list(palette[:32]) + [(0, 0, 0)] * max(0, 32 - len(palette))
+    return first + [(r >> 1, g >> 1, b >> 1) for r, g, b in first]
+
+
+def parse_kv(text: str) -> dict[str, str]:
+    """key=value lines, as INFO and the lease commands answer."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v
+    return out
 
 
 def _button(name: str) -> int:
@@ -187,11 +258,18 @@ class Amiga:
     daemon that cannot get wedged into an ambiguous state.
     """
 
-    def __init__(self, host: str, port: int = 7846, token: str = "", timeout: float = 30.0):
+    def __init__(self, host: str, port: int = 7846, token: str = "", timeout: float = 30.0,
+                 client: str | None = None):
         self.host = host
         self.port = port
         self.token = token
         self.timeout = timeout
+        # The name this client gives for machine leases (CMD_AS). Empty: say
+        # nothing, as before 0.17.0 — fine until somebody holds a lease.
+        if client is None:
+            client = os.environ.get("AMIGA_CLIENT", "")
+        self.client = client[:31]
+        self._agent_has_as = True
         # Opt-in: every command is a new connection, and a handshake costs a
         # 68060 at 50 MHz about 2 s against 15 ms for plain.
         self.tls = os.environ.get("AMIGA_TLS", "off").lower() == "on"
@@ -275,6 +353,15 @@ class Amiga:
 
     def _request(self, code: int, payload: bytes = b"", timeout: float | None = None) -> bytes:
         try:
+            return self._request_once(code, payload, timeout)
+        except _NoAS:
+            # An agent older than 0.17.0 answered AS with "unknown command"
+            # and hung up. Remember, and ask again without the name.
+            self._agent_has_as = False
+            return self._request_once(code, payload, timeout)
+
+    def _request_once(self, code: int, payload: bytes = b"", timeout: float | None = None) -> bytes:
+        try:
             sock = self._connect()
         except OSError as e:
             raise AmigaUnreachable(
@@ -288,6 +375,14 @@ class Amiga:
                 if self.token:
                     sock.sendall(_frame(CMD_AUTH, self.token.encode("latin-1")))
                     self._read_response(sock)
+                if self.client and self._agent_has_as:
+                    sock.sendall(_frame(CMD_AS, self.client.encode("latin-1", "replace")))
+                    try:
+                        self._read_response(sock)
+                    except AmigaError as e:
+                        if "unknown command" in str(e):
+                            raise _NoAS() from e
+                        raise
                 if len(payload) > MAXFRAME:
                     # The agent drops such a frame without answering, which
                     # reaches us as a bare BrokenPipeError halfway through
@@ -376,6 +471,58 @@ class Amiga:
 
     def read_file(self, path: str) -> bytes:
         return self._request(CMD_GET, path.encode("latin-1"))
+
+    def download(self, path: str, local_path: str, chunk: int = DOWNLOAD_CHUNK,
+                 progress=None) -> int:
+        """Copy a file of any size from the Amiga to `local_path`.
+
+        GET answers in one frame, so it stops at 16 MiB; this reads GETRANGE
+        pieces until a short one says the file has ended. Written to a temp
+        file and renamed, so an interrupted copy never looks finished.
+        Returns the byte count.
+        """
+        local_path = os.path.expanduser(local_path)
+        d = os.path.dirname(os.path.abspath(local_path))
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".amiga-dl-")
+        total = 0
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                while True:
+                    piece = self.read_range(path, total, chunk)
+                    fh.write(piece)
+                    total += len(piece)
+                    if progress:
+                        progress(total)
+                    if len(piece) < chunk:
+                        break
+            os.replace(tmp, local_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return total
+
+    # -- leases ---------------------------------------------------------------
+
+    def claim(self, prio: int = 0, ttl: int = 600, preempt: bool = False,
+              break_running: bool = False, note: str = "") -> dict[str, str]:
+        """Take this Amiga, or a place in its queue (agent 0.17+, needs a client name)."""
+        if not self.client:
+            raise AmigaError("leases need a client name: set AMIGA_CLIENT")
+        flags = (CLAIM_PREEMPT if preempt else 0) | (CLAIM_BREAK if break_running else 0)
+        payload = struct.pack(">BBH", max(0, min(prio, 255)), flags,
+                              max(0, min(int(ttl), 65535))) + note.encode("latin-1", "replace")[:47]
+        return parse_kv(self._request(CMD_CLAIM, payload).decode("latin-1", "replace"))
+
+    def release(self) -> dict[str, str]:
+        if not self.client:
+            raise AmigaError("leases need a client name: set AMIGA_CLIENT")
+        return parse_kv(self._request(CMD_RELEASE).decode("latin-1", "replace"))
+
+    def leases(self) -> dict[str, str]:
+        return parse_kv(self._request(CMD_LEASES).decode("latin-1", "replace"))
 
     def rexx_ports(self) -> list[str]:
         """List the Amiga's public message ports — what ARexx can `address`."""
@@ -811,7 +958,7 @@ class Amiga:
         body = self._request(CMD_SHOT, payload, timeout=timeout)
         if len(body) < 8:
             raise AmigaUnreachable("truncated screenshot response")
-        fmt, _rsvd, width, height, ncolors = struct.unpack(">BBHHH", body[:8])
+        fmt, flags, width, height, ncolors = struct.unpack(">BBHHH", body[:8])
         off = 8
 
         if fmt == SHOT_CHUNKY:
@@ -840,4 +987,23 @@ class Amiga:
             mask = ncolors - 1
             if ncolors & mask == 0:
                 pixels = pixels.translate(bytes(i & mask for i in range(256)))
+
+        if fmt == SHOT_CHUNKY and flags & SHOTF_HAM:
+            depth = 8 if ncolors > 64 else 6
+            if x > 0:
+                # A HAM pixel is only known from the ones to its left, back to
+                # the line start, so grab from column 0 and crop.
+                full = self.screenshot(timeout=timeout, x=0, y=y,
+                                       w=(x + width), h=height, screen=screen)
+                stride = full.width * 3
+                rows = b"".join(full.pixels[r * stride + x * 3: r * stride + (x + width) * 3]
+                                for r in range(full.height))
+                return Screenshot(width=width, height=full.height, palette=None,
+                                  pixels=rows, mode=full.mode)
+            rgb = decode_ham(width, height, palette, pixels, depth)
+            return Screenshot(width=width, height=height, palette=None, pixels=rgb,
+                              mode=f"ham{depth}")
+        if fmt == SHOT_CHUNKY and flags & SHOTF_EHB:
+            return Screenshot(width=width, height=height, palette=ehb_palette(palette),
+                              pixels=pixels, mode="ehb")
         return Screenshot(width=width, height=height, palette=palette, pixels=pixels)

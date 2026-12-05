@@ -34,11 +34,11 @@ Two halves:
 | Tool | What it does |
 |---|---|
 | `amiga_shell` | Run an AmigaDOS command — stdout, stderr, and return code |
-| `amiga_read_file` | Read a file; text inline, binaries base64 |
+| `amiga_read_file` | Read a file; text inline, binaries base64 — or save any size to the Mac with `local_path` |
 | `amiga_write_file` | Write or overwrite a file, binaries included |
 | `amiga_list_dir` | List a drawer with sizes, protection bits, datestamps |
 | `amiga_system_info` | Kickstart, CPU/FPU, free Chip/Fast, volumes, assigns |
-| `amiga_screenshot` | Capture a screen as PNG — planar or RTG, whole or a region |
+| `amiga_screenshot` | Capture a screen as PNG — planar (HAM6/HAM8/EHB included) or RTG, whole or a region |
 | `amiga_screens` | List every open screen, front to back, with geometry |
 | `amiga_pointer` | Where the pointer is — no image transferred |
 | `amiga_region_changed` | Checksum a region: "has anything changed yet?" |
@@ -55,6 +55,9 @@ Two halves:
 | `amiga_menu_select` | Invoke a menu item by name (via its keyboard shortcut) |
 | `amiga_arexx` | Run an ARexx program — `ADDRESS` any app's port, get its RESULT |
 | `amiga_rexx_ports` | List the public ARexx/message ports you can talk to |
+| `amiga_claim` | Take the Amiga for a while, or queue for it, when several agents share it |
+| `amiga_release` | Give it back so the next one in the queue gets it |
+| `amiga_leases` | Who holds it, for how long, who waits, and whether it is paused |
 
 Together those are enough to actually work: read a Startup-Sequence and fix it,
 cross-compile a binary and push it over and run it, launch a GUI program and
@@ -111,7 +114,7 @@ Two things are worth knowing before you drive a GUI:
 
 ### Download the release
 
-Grab [`amiagent-0.16.0.lha`](https://github.com/thomas-luebker/amimcp/releases/latest)
+Grab [`amiagent-0.17.0.lha`](https://github.com/thomas-luebker/amimcp/releases/latest)
 and unpack it on the Amiga. It contains `amiagent` (68000, runs on everything)
 and `amiagent.020` (68020+), plus two status monitors you can run next to it:
 `amimon` (GadTools, runs on any OS 2.04+ machine) and `amimon-mui` (MUI 3.8+,
@@ -160,7 +163,14 @@ amiagent TOKEN=pickasecret
 It prints that it is listening on port 7846 and waits. **Ctrl-C** stops it; if
 you backgrounded it, find it with `Status` and `Break <n> C`.
 
-Options: `PORT/N` (default 7846), `TOKEN/K`, `QUIET/S`, `VERBOSE/S`.
+Options: `PORT/N` (default 7846), `TOKEN/K`, `QUIET/S`, `VERBOSE/S`,
+`STARTDELAY/N/K` (seconds to wait before starting — after a reset, say),
+`WAITNET/N/K` (keep trying for a TCP/IP stack that comes up later, in seconds),
+`CX_PRIORITY/N/K` (its priority as a commodity).
+
+amiagent is a **commodity** (0.17+): it is listed in *Exchange*, where
+unticking *Active* **pauses** the machine — every command is refused with a
+"paused" answer until you tick it again — and *Remove* stops the agent.
 
 To start it at boot, add this to `S:User-Startup`, **after** your TCP stack
 comes up:
@@ -180,6 +190,9 @@ icon, *Icons/Information*, and edit:
 | `TOKEN=pickasecret` | the shared secret. **Set this one.** |
 | `PORT=7846` | the port to listen on |
 | `VERBOSE` | open a window and log every request to it |
+| `STARTDELAY=10` | wait that many seconds before starting (0.17+) |
+| `WAITNET=60` | wait up to that long for the TCP/IP stack (0.17+) |
+| `CX_PRIORITY=0` | commodity priority (0.17+) |
 | `DONOTWAIT` | for a copy of the icon in `SYS:WBStartup` — read by Workbench, not by the agent |
 
 The shipped icon carries all four already, wrapped in parentheses —
@@ -193,13 +206,49 @@ anyway or quit) and a startup failure such as the TCP/IP stack not being up
 yet. `VERBOSE` opens a window instead, and **Ctrl-C in that window stops the
 agent**.
 
-Without a window, the way to stop a Workbench-started agent is its own ARexx
-port:
+Without a window, the way to stop a Workbench-started agent is *Remove* in
+Exchange, or its own ARexx port:
 
 ```rexx
 address AMIAGENT
 'QUIT'
 ```
+
+The same port also takes `PAUSE`, `RESUME`, `LEASES` (who holds the machine,
+who waits) and `KICK` (end the current lease by hand) — see below.
+
+### Several agents, one Amiga: leases (0.17+)
+
+When more than one Claude session (or any other client) works on the same
+Amiga, they take turns instead of negotiating among themselves:
+
+- each MCP server names itself — `AMIGA_CLIENT`, or by default the project
+  folder plus its process id, e.g. `raytracer-4127`;
+- `amiga_claim` takes the machine for a number of seconds, or a place in the
+  queue (optionally waiting until it is granted); `amiga_release` gives it back;
+- while one client holds it, every other client's commands answer
+  `BUSY: raytracer-4127 holds this Amiga (prio 80, 240s left: …). You are #2 in
+  the queue`;
+- the queue is served by **priority**, then by waiting time. Priorities are
+  set on the Amiga, in `ENV:amiagent.prio` (copy it to `ENVARC:` to keep it):
+
+  ```
+  # pattern     priority (1-100); first match wins, * works as #?
+  raytracer*    80
+  sampler*      60
+  ```
+
+  Names not listed are capped at 50. The file is read on every claim.
+- a **critical** claim (`preempt`) takes the machine from a lower-priority
+  holder at once, optionally sending Ctrl-C to its running command. The holder
+  goes back to the front of the queue and is told who, when and why on its next
+  request — MCP has no way to push a message to it earlier.
+- a lease ends on release, when its time is up, or after 5 minutes of silence
+  while someone is waiting.
+
+Nothing changes until somebody claims: with no lease held, the agent answers
+everyone as before. Leases make clients take turns; they are not security —
+the token is. The protocol is in [PROTOCOL.md](PROTOCOL.md#leases-017).
 
 ### Watch it work: amimon and amimon-mui
 
@@ -320,6 +369,7 @@ than a client one.
 | `AMIGA_PORT` | `7846` | Port `amiagent` listens on |
 | `AMIGA_TOKEN` | *(none)* | Must match the agent's `TOKEN=` |
 | `AMIGA_TIMEOUT` | `30` | Default per-request timeout, seconds |
+| `AMIGA_CLIENT` | `<folder>-<pid>` | This server's name for leases (`amiga_claim`) and in `ENV:amiagent.prio` |
 
 ## Security — read this before opening the port
 
@@ -401,9 +451,12 @@ and about 7 seconds on the wire; the PNG that reaches Claude is around 850 KiB.
 - **16 MiB per frame.** A single request/response is capped at 16 MiB. Larger
   files go in pieces: `amiga_write_file` / `write_file` upload past 1 MiB as
   checksummed `PUTRANGE` pieces (agent 0.16+; an older agent takes up to 16 MiB
-  in one `PUT` and refuses beyond), downloads use `GETRANGE`. The Swift
-  amifleet client still uploads big files as parts plus `Join`, and
-  `amiga_read_file` is one frame.
+  in one `PUT` and refuses beyond), and `amiga_read_file` with `local_path`
+  downloads any size in `GETRANGE` pieces. The Swift amifleet client still
+  uploads big files as parts plus `Join`.
+- **Leases are only seen by clients that name themselves.** amifleet, amifleet68
+  and other clients that send no name are refused like anyone else while
+  someone holds the lease.
 
 ## How it works
 

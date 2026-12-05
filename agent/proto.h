@@ -113,6 +113,24 @@
                          * upload a file past the 16 MiB frame limit. */
 #define PUTRANGE_APPEND 0xFFFFFFFFUL
 
+/* Machine leases: several clients sharing one Amiga take turns instead of
+ * negotiating among themselves. See PROTOCOL.md "Leases". */
+#define CMD_AS      0x1A  /* connection preamble like AUTH: the client's name,
+                         * text, at most LEASE_NAMELEN-1 printable bytes. Reply
+                         * empty; the connection stays open for the request. */
+#define CMD_CLAIM   0x1B  /* u8 prio, u8 flags, u16 ttl seconds + note text.
+                         * Needs AS. Reply: key=value lines (state=granted or
+                         * state=queued, pos, holder, ...). Calling it again
+                         * renews a held lease or refreshes a queue place. */
+#define CMD_RELEASE 0x1C  /* empty. Gives the lease back, or leaves the queue. */
+#define CMD_LEASES  0x1D  /* empty. key=value lines: paused, holder, queue. */
+#define CLAIM_PREEMPT 0x01  /* take the lease from a holder of LOWER priority;
+                             * the holder goes back to the head of the queue
+                             * and is told on its next request */
+#define CLAIM_BREAK   0x02  /* with PREEMPT: also Ctrl-C the running EXEC */
+#define LEASE_NAMELEN 32
+#define LEASE_QUEUE   16
+#define LEASE_PRIO_DEFAULT 50   /* also the ceiling for unconfigured names */
 /* CMD_SHOT payload is optional, and omitting it means "the whole frontmost
  * screen" exactly as before:
  *
@@ -195,7 +213,11 @@
 /* Screenshot payload formats. */
 #define SHOT_CHUNKY 1   /* palette + 1 byte/pixel */
 #define SHOT_RGB24  2   /* 3 bytes/pixel, no palette */
+/* Byte 1 of a SHOT_CHUNKY header: how to read the indices. Without these a
+ * HAM screen decodes as noise, since a HAM "index" is half control bits. */
+#define SHOTF_HAM 0x01  /* HAM6 (depth 6) or HAM8 (depth 8): decode on the Mac */
+#define SHOTF_EHB 0x02  /* Extra Half-Brite: colours 32-63 are 0-31 halved */
 
-#define AMIAGENT_VERSION "0.16.0"
+#define AMIAGENT_VERSION "0.17.0"
 
 #endif /* AMIMCP_PROTO_H */

@@ -27,6 +27,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
 
 from amiga import (  # noqa: E402
+    CMD_AS, CMD_CLAIM, CMD_LEASES, CMD_RELEASE, CLAIM_PREEMPT, SHOTF_HAM,
     CMD_ABANDON, CMD_AUTH, CMD_BREAK, CMD_EXEC, CMD_GET, CMD_GETRANGE, CMD_INFO, CMD_INPUT,
     CMD_LIST, CMD_PUTRANGE, CMD_REBOOT, CMD_HASH, CMD_PING, CMD_POINTER, CMD_PUT, CMD_SCREENS, CMD_SHOT, HDRLEN,
     IN_BUTTON, IN_CLICK, IN_HOME, IN_KEY, IN_MOVE, IN_RMOVE, IN_SCRIPT,
@@ -42,6 +43,118 @@ TRUECOLOR = False
 SHOT_NOISE = False
 # Answer PUTRANGE with "unknown command", as every agent before 0.16.0 does.
 NO_PUTRANGE = False
+
+# Answer AS with "unknown command" and hang up, as every agent before 0.17.0.
+NO_AS = False
+# Serve a HAM6 screen (see fake_ham_shot).
+HAM = False
+# Every AS name seen, in order.
+AS_LOG: list[str] = []
+
+
+class Leases:
+    """A small model of the agent's lease table (agent/amiagent.c), enough to
+    exercise the client. Priority cap for unconfigured names is 50; PRIOS
+    stands in for ENV:amiagent.prio."""
+
+    PRIOS: dict[str, int] = {}
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.holder = None       # dict(name, prio, until, note)
+        self.queue = []          # dicts, arrival order
+        self.notice = {}
+        self.paused = False
+
+    def cap(self, name, asked):
+        c = self.PRIOS.get(name, 50)
+        return c if asked == 0 or asked > c else asked
+
+    def pos(self, ent):
+        return 1 + sum(1 for q in self.queue if q is not ent and
+                       (q["prio"], -q["since"]) > (ent["prio"], -ent["since"]))
+
+    def promote(self):
+        self.holder = None
+        if self.queue:
+            best = max(self.queue, key=lambda q: (q["prio"], -q["since"]))
+            self.queue.remove(best)
+            self.holder = dict(best, until=time.time() + best["ttl"])
+
+    def status(self, who):
+        out = [f"paused={int(self.paused)}"]
+        if self.holder:
+            h = self.holder
+            out += [f"holder={h['name']}", f"holder_prio={h['prio']}",
+                    f"holder_left={max(0, int(h['until'] - time.time()))}",
+                    "holder_idle=0", f"holder_note={h['note']}"]
+        else:
+            out.append("holder=")
+        out.append(f"queue={len(self.queue)}")
+        for q in self.queue:
+            out.append(f"q{self.pos(q)}={q['name']} prio={q['prio']} waited=0 note={q['note']}")
+        if who:
+            out += [f"you={who}", f"your_prio_cap={self.cap(who, 0)}"]
+        return out
+
+    def claim(self, who, body):
+        if not who:
+            raise ValueError("CLAIM needs a client name: send AS first")
+        asked, flags, ttl = struct.unpack(">BBH", body[:4])
+        note = body[4:].decode("latin-1")
+        prio = self.cap(who, asked)
+        ttl = ttl or 600
+        h = self.holder
+        how = None
+        if h is None:
+            how = "granted"
+        elif h["name"] == who:
+            how = "renewed"
+        elif flags & CLAIM_PREEMPT and prio > h["prio"]:
+            self.queue.append(dict(h, since=-1))
+            self.notice[h["name"]] = f"preempted by {who} (prio {prio} > {h['prio']})"
+            how = "preempted"
+        if how:
+            self.queue = [q for q in self.queue if q["name"] != who]
+            self.holder = dict(name=who, prio=prio, ttl=ttl, note=note,
+                               until=time.time() + ttl, since=time.time())
+            out = ["state=granted", f"how={how}", f"prio={prio}", f"ttl={ttl}"]
+        else:
+            ent = next((q for q in self.queue if q["name"] == who), None)
+            if ent is None:
+                ent = dict(name=who, since=time.time())
+                self.queue.append(ent)
+            ent.update(prio=prio, ttl=ttl, note=note)
+            out = ["state=queued", f"pos={self.pos(ent)}", f"prio={prio}"]
+        return "\n".join(out + self.status(who)) + "\n"
+
+    def release(self, who):
+        if self.holder and self.holder["name"] == who:
+            self.promote()
+            r = "released"
+        elif any(q["name"] == who for q in self.queue):
+            self.queue = [q for q in self.queue if q["name"] != who]
+            r = "left the queue"
+        else:
+            r = "nothing held"
+        return "\n".join([f"result={r}"] + self.status(who)) + "\n"
+
+    def gate(self, who):
+        if self.paused:
+            raise PermissionError("BUSY: this Amiga is paused at the machine")
+        h = self.holder
+        if h is None or h["name"] == who:
+            return
+        n = self.notice.pop(who, None)
+        msg = f"BUSY: {n + '. ' if n else ''}{h['name']} holds this Amiga (prio {h['prio']})"
+        ent = next((q for q in self.queue if q["name"] == who), None)
+        msg += f". You are #{self.pos(ent)} in the queue." if ent else ". You are not queued: CLAIM to queue."
+        raise PermissionError(msg)
+
+
+LEASES = Leases()
 
 ROOT = "/tmp/fakeamiga"
 TOKEN = ""
@@ -104,6 +217,26 @@ def fake_shell(command: str) -> tuple[int, str]:
     except Exception as e:  # noqa: BLE001
         return 20, f"fake_agent: {e}\n"
     return 205, f"{parts[0]}: unknown command (fake_agent implements a subset)\n"
+
+
+def fake_ham_shot(region=None) -> bytes:
+    """A 16x2 HAM6 screen. Row 0: base colour 1, then modify red/green/blue,
+    then base 0 again. Row 1: all modify-blue ramps."""
+    sw, sh = 16, 2
+    pal = [(0, 0, 0), (0x11, 0x22, 0x33)] + [(0, 0, 0)] * 62
+    full = bytearray(sw * sh)
+    row0 = [0x01, 0x2F, 0x3A, 0x15, 0x00] + [0x1F] * 11
+    row1 = [0x10 | (x & 0xF) for x in range(sw)]
+    full[:sw] = bytes(row0)
+    full[sw:] = bytes(row1)
+    ox = oy = 0
+    w, h = sw, sh
+    if region:
+        ox, oy, rw, rh, _ = region
+        w, h = (rw or sw - ox), (rh or sh - oy)
+    pixels = b"".join(bytes(full[(oy + y) * sw + ox:(oy + y) * sw + ox + w]) for y in range(h))
+    palette = b"".join(bytes(c) for c in pal)
+    return struct.pack(">BBHHH", SHOT_CHUNKY, SHOTF_HAM, w, h, 64) + palette + pixels
 
 
 def fake_screenshot(region=None) -> bytes:
@@ -324,6 +457,7 @@ class Handler(socketserver.BaseRequestHandler):
 
     def handle(self) -> None:
         authed = not TOKEN
+        self.who = ""
         try:
             while True:
                 hdr = self.recv_exact(HDRLEN)
@@ -343,6 +477,14 @@ class Handler(socketserver.BaseRequestHandler):
                 if not authed:
                     self.reply(ST_AUTH)
                     return
+                if code == CMD_AS:
+                    if NO_AS:
+                        self.reply(ST_ERR, b"unknown command")
+                        return
+                    self.who = body.decode("latin-1")
+                    AS_LOG.append(self.who)
+                    self.reply(ST_OK)
+                    continue
 
                 self.dispatch(code, body)
                 return  # one command per connection, like the real agent
@@ -351,13 +493,22 @@ class Handler(socketserver.BaseRequestHandler):
 
     def dispatch(self, code: int, body: bytes) -> None:
         try:
+            if code == CMD_CLAIM:
+                return self.reply(ST_OK, LEASES.claim(self.who, body).encode("latin-1"))
+            if code == CMD_RELEASE:
+                return self.reply(ST_OK, LEASES.release(self.who).encode("latin-1"))
+            if code == CMD_LEASES:
+                return self.reply(ST_OK, "\n".join(LEASES.status(self.who)).encode("latin-1"))
+            if code not in (CMD_PING, CMD_INFO):
+                LEASES.gate(self.who)
             if code == CMD_PING:
                 self.reply(ST_OK, b"fake_agent 0.1.0  AmigaOS dos.library 40\n")
             elif code == CMD_INFO:
                 self.reply(ST_OK, fake_info())
             elif code == CMD_SHOT:
                 region = struct.unpack(">HHHHB", body[:9]) if len(body) >= 9 else None
-                self.reply(ST_OK, fake_truecolor_shot(region) if TRUECOLOR
+                self.reply(ST_OK, fake_ham_shot(region) if HAM
+                           else fake_truecolor_shot(region) if TRUECOLOR
                            else fake_screenshot(region))
             elif code == CMD_SCREENS:
                 self.reply(ST_OK, fake_screens())

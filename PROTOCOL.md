@@ -70,6 +70,10 @@ exception: it precedes the real request on the same connection.
 | 0x17 | `ABANDON` | *(empty)*                          | Text. The running `EXEC` is left running and the slot is free; up to 8 at once |
 | 0x18 | `REBOOT` | *(empty)*                           | Text, sent before `ColdReboot()` about 2 s later |
 | 0x19 | `PUTRANGE` | `offset` (u32) + `pathlen` (u16) + path + file bytes | `pos`, `size`, `adler32` (u32 each) — see below |
+| 0x1A | `AS` | Client name, text (preamble, like `AUTH`) | *(empty)* — see Leases |
+| 0x1B | `CLAIM` | `prio` (u8) + `flags` (u8) + `ttl` (u16, s) + note | `key=value` lines |
+| 0x1C | `RELEASE` | *(empty)* | `key=value` lines |
+| 0x1D | `LEASES` | *(empty)* | `key=value` lines |
 
 Text payloads are **not** NUL-terminated; the frame length delimits them.
 
@@ -159,6 +163,74 @@ to the hardfile on the host, including reads at and across 4 GiB (sparse
 8 GiB second unit) and a 2 GiB partition end to end; bad offsets and lengths,
 unknown devices and an empty floppy drive (`read error 29`) are refused.
 Not yet run on real hardware (A4000 `scsi.device`, PiStorm `brcm-sdhc`).
+
+## Leases (0.17)
+
+For several clients sharing one Amiga — in practice several Claude sessions,
+each running its own MCP server — the agent keeps a lease: one holder at a
+time, a queue behind it, priorities, and pre-emption. Without any `CLAIM` the
+agent behaves exactly as before.
+
+**Naming.** `AS` is a per-connection preamble like `AUTH`: the client's name
+(up to 31 printable bytes), sent after `AUTH` and before the request. The
+agent answers `OK` and keeps the connection open. An agent before 0.17 answers
+`unknown command` and closes; a client then reconnects and stops sending it.
+The MCP server names itself from `AMIGA_CLIENT`, or `<cwd name>-<pid>`.
+
+**Refusal.** While a lease is held, every command from any other client —
+including one that sent no `AS` — is answered `ERR` with a text starting
+`BUSY: `, saying who holds it, at which priority, for how many more seconds,
+and the asker's place in the queue. `PING`, `INFO`, `HELLO`, `CLAIM`,
+`RELEASE` and `LEASES` are always answered. Old clients just see the error text.
+
+**CLAIM** `u8 prio, u8 flags, u16 ttl, note`. `ttl` 0 means 600 s. The reply
+is `key=value` lines: `state=granted` (with `how=granted|renewed|preempted`,
+`prio`, `ttl`) or `state=queued` (with `pos`, `prio`), then the `LEASES`
+lines. Claiming again renews a held lease or refreshes a queue place.
+
+- **Priority** 1–100. The Amiga caps it: `ENV:amiagent.prio` (else
+  `ENVARC:`), one `pattern priority` per line, AmigaDOS patterns (`*` is read as `#?`), first match
+  wins, read on every claim. An unconfigured name is capped at 50. `prio 0`
+  asks for the cap.
+- **Order.** The queue is served by priority, then by waiting time.
+- **`CLAIM_PREEMPT` (0x01)** takes the lease from a holder of *lower*
+  priority. The holder goes to the front of its priority in the queue, keeping
+  the time it had left, and gets a notice (`preempted at 14:02:11 by
+  raytracer-1 (prio 80 > 50): ...`) in the `BUSY` text of its next request.
+  There is no way to push a message to an MCP client, so notification means
+  "told the next time it asks".
+- **`CLAIM_BREAK` (0x02)**, with `PREEMPT`: also send Ctrl-C to the running
+  `EXEC`.
+
+**Ending.** `RELEASE`, the `ttl` running out, or the holder sending nothing for
+300 s **while someone waits** ends a lease. The best waiter then gets it. A
+waiter that has not asked for anything in 180 s is dropped from the queue.
+
+**LEASES** reply: `paused`, `holder`, `holder_prio`, `holder_left`,
+`holder_idle`, `holder_note`, `queue`, then `q<pos>=name prio=.. waited=..
+note=..`, then `you` and `your_prio_cap` if the connection sent `AS`.
+
+**Pause.** In Exchange, *Disable* on the `amiagent` commodity pauses the
+machine: every command except the always-answered ones gets `BUSY: this Amiga
+is paused`. *Enable* resumes and *Remove* stops the agent. The local ARexx port
+does the same: `PAUSE`, `RESUME`, `LEASES`, and `KICK` (end the current
+lease by hand).
+
+**For a GUI.** The status board semaphore (`status.h`, board version 4) carries
+`paused`, `queue_len`, `lease_holder`, `lease_prio`, `lease_left`,
+`lease_note` and `queue_text`, so a control panel reads state without a socket
+and acts through the ARexx port.
+
+Leases make clients take turns; they are not a security boundary. The token is.
+
+## Start-up options (0.17)
+
+Shell arguments or tool types, same names:
+
+- `STARTDELAY=<s>` waits before doing anything, e.g. from `WBStartup` after a reset.
+- `WAITNET=<s>` keeps trying `bsdsocket.library` for that long, instead of
+  failing at once when the TCP/IP stack comes up after the agent starts.
+- `CX_PRIORITY=<n>` is the commodity priority.
 
 ## Statuses (response `code`)
 
@@ -376,7 +448,7 @@ the item's keyboard shortcut character if it has one. Invoke an item with
 ```
 offset  size  field
 0       1     fmt      1 = palette + chunky, 2 = packed RGB24
-1       1     rsvd
+1       1     flags    fmt 1 only: 0x01 HAM, 0x02 EHB (0.17+); 0 before
 2       2     width
 4       2     height
 6       2     ncolors  (0 when fmt = 2)
@@ -393,6 +465,13 @@ truecolor screens.
 The Amiga sends raw pixels and the Mac encodes the PNG. Doing it this way keeps
 zlib off the 68000 entirely, and the raw form is small enough not to matter — a
 full 640×256 8-bit screen is 160 KiB.
+
+**HAM and EHB (0.17).** On a native HAM6/HAM8 screen the "indices" are half
+control bits, and on Extra Half-Brite colours 32–63 are not in the colour map,
+so the agent says which in the `flags` byte and the Mac decodes: HAM to RGB24,
+EHB by appending the halved palette. A HAM pixel depends on every pixel to its
+left, so a client asking for a region that does not start at column 0 grabs
+from column 0 and crops. RTG modes never set either flag.
 
 Capture targets the **frontmost** screen, so whatever you are looking at is
 what you get, including a Guru.
