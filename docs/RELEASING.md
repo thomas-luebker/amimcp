@@ -119,13 +119,18 @@ The current version, comm/net/amiagent-<new>.lha, was uploaded on <date>. Its
 Uploader and author on both is <the Uploader: address>.
 ```
 
-> **Set the replace.** The `.readme` must carry a `Replaces:` line naming the
-> *previous* upload's full Aminet path, and the upload form's replace field
-> must name it too:
+> **Set the replace — with the wildcard.** The `.readme` must carry exactly
+> this line, and the upload form's replace field (when the form is up) the
+> same pattern:
 >
 > ```
-> Replaces:     comm/net/amiagent-<previous version>.lha
+> Replaces:     comm/net/amiagent-*
 > ```
+>
+> Not `amiagent-<previous>.lha`: the archive name carries the version, so
+> naming one predecessor leaves every older one listed. djbase asked for the
+> wildcard on 2026-12-14, with five versions (0.13.1 – 0.17.0) side by side.
+> It is the same line every release — nothing to fill in, nothing to forget.
 >
 > Without it Aminet keeps every version ever uploaded side by side instead of
 > only the current one, and users downloading "amiagent" get whichever one they
@@ -139,7 +144,7 @@ Uploader:     thomas@amiga-imager.com (Thomas Luebker)
 Author:       thomas@amiga-imager.com (Thomas Luebker)
 Type:         comm/net
 Version:      x.y.z
-Replaces:     comm/net/amiagent-<previous>.lha
+Replaces:     comm/net/amiagent-*
 Architecture: m68k-amigaos >= 2.0
 Distribution: Aminet
 URL:          https://amiga-imager.com
