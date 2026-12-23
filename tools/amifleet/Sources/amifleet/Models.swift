@@ -5,22 +5,14 @@ import SwiftUI
 import Darwin
 import AmigaKit
 
-struct Machine: Identifiable, Codable, Hashable {
-    var id = UUID()
-    var name: String
-    var host: String
-    var port: UInt16 = 7846
-    var token: String = ""
-
-    var client: AmigaClient { AmigaClient(host: host, port: port, token: token) }
-}
-
 struct MachineStatus {
     var online = false
     var latencyMs: Int?
     var info: [String: String] = [:]
     var lastError: String?
     var lastSeen: Date?
+    /// Whether the last good answer came over TLS; nil before the first one.
+    var encrypted: Bool?
 
     var agent: String { info["agent"] ?? "—" }
     var cpu: String { info["cpu"] ?? "—" }
@@ -40,9 +32,11 @@ final class Fleet: ObservableObject {
     @Published var machines: [Machine] = []
     @Published var status: [UUID: MachineStatus] = [:]
     @Published var scanning = false
+    /// Why tokens could not be read from or saved to the keychain, if so.
+    @Published var storageProblem: String?
 
     private var pollTask: Task<Void, Never>?
-    private static let defaultsKey = "amifleet.machines"
+    private let store = MachineStore()
 
     init() {
         load()
@@ -53,24 +47,24 @@ final class Fleet: ObservableObject {
 
     private func load() {
         // A fresh install starts EMPTY — the user connects via Scan LAN or Add…
-        // (no personal fleet baked into the shipped app). An existing config is
-        // restored as-is.
-        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
-           let saved = try? JSONDecoder().decode([Machine].self, from: data) {
-            machines = saved
-        } else {
-            machines = []
-        }
+        // (no personal fleet baked into the shipped app).
+        machines = store.load()
+        storageProblem = store.problem
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(machines) {
-            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
-        }
+        store.save(machines)
+        storageProblem = store.problem
     }
 
     func add(_ m: Machine) { machines.append(m); save(); refreshNow() }
-    func remove(_ m: Machine) { machines.removeAll { $0.id == m.id }; status[m.id] = nil; save() }
+    func remove(_ m: Machine) {
+        machines.removeAll { $0.id == m.id }
+        status[m.id] = nil
+        save()
+        store.forgetToken(of: m.id)
+        storageProblem = storageProblem ?? store.problem
+    }
     func machine(_ id: UUID?) -> Machine? { machines.first { $0.id == id } }
 
     func update(_ m: Machine) {
@@ -103,6 +97,7 @@ final class Fleet: ObservableObject {
                         st.online = true
                         st.latencyMs = Int(Date().timeIntervalSince(t0) * 1000)
                         st.lastSeen = Date()
+                        st.encrypted = AmigaClient.tlsStatus(host: m.host, port: m.port)
                     } catch {
                         st.online = false
                         st.lastError = error.localizedDescription

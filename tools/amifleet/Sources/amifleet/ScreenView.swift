@@ -15,7 +15,7 @@ import AmigaKit
 final class ScreenSession: ObservableObject {
     @Published var image: CGImage?
     @Published var screenSize = CGSize(width: 640, height: 256)
-    @Published var statusLine = "connecting…"
+    @Published var statusLine = Language.t("connecting…", "verbinde…")
     @Published var paused = false
 
     private let client: AmigaClient
@@ -62,9 +62,9 @@ final class ScreenSession: ObservableObject {
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             screenSize = CGSize(width: shot.width, height: shot.height)
             image = Self.makeImage(shot)
-            statusLine = "\(shot.width)×\(shot.height) — frame in \(ms) ms"
+            statusLine = Language.t("\(shot.width)×\(shot.height) — frame in \(ms) ms", "\(shot.width)×\(shot.height), Bild in \(ms) ms")
         } catch {
-            statusLine = "capture failed: \(error.localizedDescription)"
+            statusLine = Language.t("capture failed: \(error.localizedDescription)", "Aufnahme fehlgeschlagen: \(error.localizedDescription)")
         }
     }
 
@@ -104,6 +104,8 @@ final class ScreenSession: ObservableObject {
 }
 
 struct ScreenView: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.language) private var t
     @EnvironmentObject var fleet: Fleet
     @Environment(\.openWindow) private var openWindow
     let machine: Machine
@@ -118,33 +120,33 @@ struct ScreenView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("\(machine.name) — live").font(WB.topaz(12)).bold().foregroundColor(.white)
-                Text(session.statusLine).font(WB.topaz(10)).foregroundColor(.white.opacity(0.8))
+                Text("\(machine.name) — live").font(theme.font(12)).bold().titleText()
+                Text(session.statusLine).font(theme.font(10)).titleText(secondary: true)
                 Spacer()
                 Button("VNC") { openWindow(id: "vnc", value: machine.id) }
-                    .buttonStyle(WBButtonStyle())
-                    .help("Open the native VNC view (installs/starts AmiVNC as needed)")
-                Toggle("Inspect", isOn: $showInspector)
-                    .toggleStyle(.checkbox).font(WB.topaz(11)).foregroundColor(.white)
+                    .themedButton()
+                    .help(t("Open the native VNC view (installs/starts AmiVNC as needed)", "Eigene VNC-Ansicht öffnen (installiert und startet AmiVNC bei Bedarf)"))
+                Toggle(t("Inspect", "Inspektor"), isOn: $showInspector)
+                    .toggleStyle(.checkbox).font(theme.font(11)).titleText()
                 Toggle("Pause", isOn: $session.paused)
-                    .toggleStyle(.checkbox).font(WB.topaz(11)).foregroundColor(.white)
+                    .toggleStyle(.checkbox).font(theme.font(11)).titleText()
             }
             .padding(8)
-            .background(WB.blue)
+            .titleBar()
 
             HStack(spacing: 0) {
                 GeometryReader { geo in
                     let fitted = fittedRect(in: geo.size)
                     ZStack {
-                        WB.darkEdge.opacity(0.6)
+                        theme.backdrop
                         if let cg = session.image {
                             Image(decorative: cg, scale: 1)
                                 .resizable()
                                 .interpolation(.none)      // chunky pixels, as nature intended
                                 .frame(width: fitted.width, height: fitted.height)
                         } else {
-                            Text("waiting for the first frame…")
-                                .font(WB.topaz(12)).foregroundColor(.white)
+                            Text(t("waiting for the first frame…", "warte auf das erste Bild…"))
+                                .font(theme.font(12)).foregroundColor(.white)
                         }
                         RemoteInputView(session: session,
                                         displayed: fitted,
@@ -159,8 +161,8 @@ struct ScreenView: View {
                 }
             }
         }
-        .background(WB.gray)
-        .navigationTitle("\(machine.name) — screen")
+        .background(theme.background)
+        .navigationTitle(t("\(machine.name) — screen", "\(machine.name) — Bildschirm"))
         .onAppear { session.start() }
         .onDisappear { session.stop() }
     }

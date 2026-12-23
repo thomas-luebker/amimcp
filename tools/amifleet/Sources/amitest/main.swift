@@ -172,7 +172,7 @@ Task {
             log("ping: \(try await c.ping())")
             let (rc, res) = try await c.arexx("return 6*7")
             log("arexx over the chosen transport: rc=\(rc) result=\(res)")
-            switch AmigaClient.tlsStatus(host: host) {
+            switch AmigaClient.tlsStatus(host: host, port: p) {
             case .some(true):  log("transport: TLS ✅ (encrypted, cert pinned)")
             case .some(false): log("transport: plain (no TLS on \(p + 1))")
             case .none:        log("transport: unknown")

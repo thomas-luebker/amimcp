@@ -13,8 +13,13 @@ let package = Package(
     targets: [
         .target(name: "AmigaKit", path: "Sources/AmigaKit"),
         .executableTarget(name: "amifleet", dependencies: ["AmigaKit"],
-                          path: "Sources/amifleet"),
+                          path: "Sources/amifleet",
+                          linkerSettings: [.unsafeFlags([
+                              "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
+                              "-Xlinker", Context.packageDirectory + "/Info.plist"])]),
         .executableTarget(name: "amitest", dependencies: ["AmigaKit"],
                           path: "Sources/amitest"),
+        .testTarget(name: "AmigaKitTests", dependencies: ["AmigaKit"],
+                    path: "Tests/AmigaKitTests", exclude: ["tls_agent.py"]),
     ]
 )

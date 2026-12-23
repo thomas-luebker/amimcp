@@ -96,6 +96,13 @@ tell "switched off" from "wrong token" at a glance.
 Two buttons on every tile: **Screen** opens the live view, **Report** opens the
 report-and-shell window. **Refresh** in the toolbar re-polls everything now.
 
+**Settings** (⌘,) holds two choices, both applied at once and remembered:
+
+- **Theme** — *Workbench 1.2*, *Workbench 3* (the default) or *macOS*, which
+  follows your light/dark setting. Also in the menu bar under **View → Theme**.
+- **Language** — German or English; by default amifleet follows the system
+  language. macOS's own menu items follow at the next launch.
+
 ---
 
 ## 6. Report & Shell
@@ -139,14 +146,24 @@ those at the machine itself.
 
 ## 8. Security — please read
 
-amiagent runs whatever commands it is sent, and the connection is **not
-encrypted**. amifleet inherits that trust model:
+amiagent runs whatever commands it is sent, and with the standard agent the
+connection is **not encrypted**. amifleet inherits that trust model:
 
 - **Always set a token**, and keep it to yourself.
 - **Keep it on a network you trust.** Never forward port 7846 through your
   router to the internet.
 - The board's Agent row will warn **OPEN, no token** for any machine running
   unprotected — treat that as a to-do, not a feature.
+
+**Encryption.** If an agent was built with TLS, amifleet uses it automatically.
+The padlock on each tile shows which it is: closed for encrypted, open for
+cleartext. The first encrypted contact remembers the agent's certificate; after
+that amifleet refuses a different certificate and never goes back to cleartext
+for that machine. If you reinstalled the agent or removed its TLS, right-click
+the tile and choose **Forget certificate…**.
+
+**Tokens** are kept in your macOS keychain. If macOS asks whether amifleet may
+use an "amifleet agent token", allow it.
 
 The first time amifleet reaches out on your network, macOS may ask for **Local
 Network** permission — allow it, or the app can't see your Amigas.
@@ -159,6 +176,8 @@ Network** permission — allow it, or the app can't see your Amigas.
 |---|---|
 | Tile red, "Host is down" / "connect timeout" | The Amiga is off, the agent isn't running, or the IP is wrong. Start `amiagent`, check the address. |
 | Tile red right after adding, token looks right | A **wrong token** makes the agent drop the connection. Right-click → Edit… and fix it. |
+| "TLS certificate changed" or "TLS failed, not going unencrypted" | The agent was reinstalled or lost its TLS — right-click → **Forget certificate…**. If you changed nothing on the Amiga, find out why first. |
+| Orange bar "Tokens: Keychain: …" | macOS refused access to the saved tokens. Unlock the keychain or allow access, then restart amifleet. |
 | **Scan** finds nothing | Your Mac's firewall may block it, or the Amigas are on a different subnet than the Mac — use **Add a machine…** with the exact IP. |
 | Live screen is slow / multi-second frames | Expected for a large RTG desktop over a ~1 MB/s link. Use **Pause** when you don't need updates; a smaller screen mode captures far faster. |
 | Live screen says "capture failed" | The agent is older than 0.5.0, or the screen mode can't be captured (needs OS 3.0+; colour needs `cybergraphics.library`). |
@@ -169,5 +188,6 @@ Network** permission — allow it, or the app can't see your Amigas.
 ## 10. Uninstall
 
 Quit amifleet and drag it from **Applications** to the Trash. It stores only a
-small list of your machines in macOS preferences; nothing is installed
+small list of your machines in macOS preferences and their tokens in your
+keychain (removing a machine deletes its token); nothing is installed
 system-wide, and nothing changes on the Amigas.

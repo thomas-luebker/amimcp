@@ -403,7 +403,7 @@ encrypted listener (the plain port + 1), generating its own certificate as
 `amiagent.pem` next to the binary on first run. The default build has no TLS. The
 bundled clients amifleet and Amiga Imager try TLS first and fall back to plain
 automatically, pinning the agent's self-signed certificate trust-on-first-use
-(like SSH).
+(like SSH). amifleet stops falling back once it has pinned an agent.
 
 The Python client and the MCP server stay on plain unless you turn TLS on:
 

@@ -32,8 +32,8 @@ public enum RFBError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .unreachable(let s): return s
-        case .proto(let s): return "RFB protocol error: \(s)"
-        case .authFailed(let s): return "VNC authentication failed: \(s)"
+        case .proto(let s): return Language.t("RFB protocol error: \(s)", "RFB-Protokollfehler: \(s)")
+        case .authFailed(let s): return Language.t("VNC authentication failed: \(s)", "VNC-Anmeldung fehlgeschlagen: \(s)")
         }
     }
 }
@@ -122,7 +122,7 @@ public final class RFBClient: @unchecked Sendable {
             let result = try recvU32()
             if result != 0 {
                 // 3.8 servers append a reason; 3.3 usually don't. Best-effort.
-                throw RFBError.authFailed("wrong password (server returned \(result))")
+                throw RFBError.authFailed(Language.t("wrong password (server returned \(result))", "falsches Passwort (Server meldet \(result))"))
             }
         default:
             throw RFBError.proto("unsupported security type \(sectype)")
@@ -146,7 +146,7 @@ public final class RFBClient: @unchecked Sendable {
         blueShift  = info[16]
         let namelen = Int(info[20]) << 24 | Int(info[21]) << 16 | Int(info[22]) << 8 | Int(info[23])
         if namelen > 0, namelen <= 4096 {
-            name = String(decoding: try recvExact(namelen), as: UTF8.self)
+            name = AmigaText.decode(try recvExact(namelen))
         }
         guard bpp == 8 || bpp == 16 || bpp == 32, width > 0, height > 0,
               width <= 8192, height <= 8192 else {
@@ -388,7 +388,7 @@ public final class RFBClient: @unchecked Sendable {
 
     /// Push the Mac's clipboard text to the Amiga (ClientCutText, RFB msg 6).
     public func sendCutText(_ text: String) throws {
-        let bytes = text.unicodeScalars.map { UInt8($0.value & 0xFF) }
+        let bytes = AmigaText.encodeDropping(text)
         var msg = Data([6, 0, 0, 0])                  // type + 3 pad
         var len = UInt32(bytes.count).bigEndian
         withUnsafeBytes(of: &len) { msg.append(contentsOf: $0) }
@@ -453,7 +453,7 @@ public final class RFBClient: @unchecked Sendable {
         var b: UInt8 = 0
         let n = recv(fd, &b, 1, 0)
         if n == 1 { return b }
-        if n == 0 { throw RFBError.unreachable("server closed the connection") }
+        if n == 0 { throw RFBError.unreachable(Language.t("server closed the connection", "Server hat die Verbindung beendet")) }
         throw RFBError.unreachable("recv: \(errnoText())")
     }
 
@@ -465,7 +465,7 @@ public final class RFBClient: @unchecked Sendable {
             let want = min(buf.count, n - out.count)
             let got = recv(fd, &buf, want, 0)
             guard got > 0 else {
-                throw RFBError.unreachable(got == 0 ? "connection closed mid-message"
+                throw RFBError.unreachable(got == 0 ? Language.t("connection closed mid-message", "Verbindung mitten in der Nachricht getrennt")
                                                     : "recv: \(errnoText())")
             }
             out.append(contentsOf: buf[0..<got])
@@ -483,7 +483,7 @@ public final class RFBClient: @unchecked Sendable {
     private func recvString() throws -> String {
         let len = Int(try recvU32())
         guard len > 0, len <= 4096 else { return "" }
-        return String(decoding: try recvExact(len), as: UTF8.self)
+        return AmigaText.decode(try recvExact(len))
     }
 
     private func openSocket(timeout: TimeInterval) throws -> Int32 {
@@ -492,7 +492,7 @@ public final class RFBClient: @unchecked Sendable {
                              ai_addr: nil, ai_next: nil)
         var res: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(host, String(port), &hints, &res) == 0, let info = res else {
-            throw RFBError.unreachable("cannot resolve \(host)")
+            throw RFBError.unreachable(Language.t("cannot resolve \(host)", "\(host) nicht gefunden"))
         }
         defer { freeaddrinfo(res) }
         let s = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
@@ -501,18 +501,18 @@ public final class RFBClient: @unchecked Sendable {
         _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
         let rc = Darwin.connect(s, info.pointee.ai_addr, info.pointee.ai_addrlen)
         if rc != 0 && errno != EINPROGRESS {
-            Darwin.close(s); throw RFBError.unreachable("connect: \(errnoText())")
+            Darwin.close(s); throw RFBError.unreachable(Language.t("connect: \(errnoText())", "Verbinden: \(errnoText())"))
         }
         if rc != 0 {
             var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
             guard poll(&pfd, 1, Int32(timeout * 1000)) == 1 else {
-                Darwin.close(s); throw RFBError.unreachable("connect timeout to \(host):\(port)")
+                Darwin.close(s); throw RFBError.unreachable(Language.t("connect timeout to \(host):\(port)", "Keine Verbindung zu \(host):\(port) (Zeitüberschreitung)"))
             }
             var err: Int32 = 0
             var len = socklen_t(MemoryLayout<Int32>.size)
             getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len)
             guard err == 0 else {
-                Darwin.close(s); throw RFBError.unreachable("connect: \(String(cString: strerror(err)))")
+                Darwin.close(s); throw RFBError.unreachable(Language.t("connect: \(posixText(err))", "Verbinden: \(posixText(err))"))
             }
         }
         _ = fcntl(s, F_SETFL, flags)
@@ -521,5 +521,5 @@ public final class RFBClient: @unchecked Sendable {
         return s
     }
 
-    private func errnoText() -> String { String(cString: strerror(errno)) }
+    private func errnoText() -> String { posixText(errno) }
 }

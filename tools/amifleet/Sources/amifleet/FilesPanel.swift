@@ -22,15 +22,16 @@ final class FilesModel: ObservableObject {
     }
 
     func load() {
-        loading = true; status = "reading \(path)…"
+        loading = true; status = Language.t("reading \(path)…", "lese \(path)…")
         Task {
             do {
                 let list = try await client.listDir(path)
                 entries = list
-                status = "\(list.count) items"
+                status = Language.t("\(list.count) items", "\(list.count) Objekte")
             } catch {
                 entries = []
-                status = "can’t read \(path): \(error.localizedDescription)"
+                status = Language.t("can’t read \(path): \(error.localizedDescription)",
+                                    "\(path) nicht lesbar: \(error.localizedDescription)")
             }
             loading = false
         }
@@ -82,17 +83,18 @@ final class FilesModel: ObservableObject {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = e.name
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        status = "downloading \(e.name)…"
+        status = Language.t("downloading \(e.name)…", "lade \(e.name)…")
         let size = e.size
         Task {
             do {
                 let data = try await client.download(full, size: size) { f in
-                    Task { @MainActor in self.status = "downloading \(e.name)… \(Int(f * 100))%" }
+                    Task { @MainActor in self.status = Language.t("downloading \(e.name)…", "lade \(e.name)…") + " \(Int(f * 100))%" }
                 }
                 try data.write(to: url)
-                status = "saved \(e.name) (\(data.count) bytes)"
+                status = Language.t("saved \(e.name) (\(data.count) bytes)", "\(e.name) gesichert (\(data.count) Bytes)")
             } catch {
-                status = "download failed: \(error.localizedDescription)"
+                status = Language.t("download failed: \(error.localizedDescription)",
+                                    "Laden fehlgeschlagen: \(error.localizedDescription)")
             }
         }
     }
@@ -114,6 +116,8 @@ final class FilesModel: ObservableObject {
 }
 
 struct FilesPanel: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.language) private var t
     @StateObject private var model: FilesModel
     @State private var pathField: String
 
@@ -124,14 +128,14 @@ struct FilesPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Files").font(WB.topaz(11)).bold().foregroundColor(.white)
+            Text(t("Files", "Dateien")).font(theme.font(11)).bold().foregroundColor(theme.sidebarText)
 
             HStack(spacing: 4) {
-                TextField("Vol:path", text: $pathField, onCommit: { model.go(to: pathField) })
-                    .textFieldStyle(.plain).font(WB.topaz(10))
-                    .padding(3).background(WB.gray).foregroundColor(.black)
-                Button("↑") { model.up(); pathField = model.path }.buttonStyle(WBButtonStyle())
-                Button("⟳") { model.load() }.buttonStyle(WBButtonStyle())
+                TextField(t("Vol:path", "Vol:Pfad"), text: $pathField, onCommit: { model.go(to: pathField) })
+                    .textFieldStyle(.plain).font(theme.font(10))
+                    .padding(3).background(theme.background).foregroundColor(theme.text)
+                Button("↑") { model.up(); pathField = model.path }.themedButton()
+                Button("⟳") { model.load() }.themedButton()
             }
 
             ScrollView {
@@ -144,18 +148,20 @@ struct FilesPanel: View {
                     }
                 }
             }
-            .background(WB.darkEdge.opacity(0.25))
+            .background(theme.section)
 
-            Text(model.status).font(WB.topaz(9)).foregroundColor(.white.opacity(0.7)).lineLimit(1)
+            Text(model.status).font(theme.font(9)).foregroundColor(theme.sidebarText.opacity(0.7)).lineLimit(1)
         }
         .padding(8)
         .frame(width: 260)
-        .background(WB.blue.opacity(0.5))
+        .background(theme.sidebar)
         .onAppear { model.load() }
     }
 }
 
 private struct FileRow: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.language) private var t
     let entry: AmigaDirEntry
     let onOpen: () -> Void
     let provider: () -> NSItemProvider
@@ -164,14 +170,14 @@ private struct FileRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(entry.isDir ? "📁" : entry.isLink ? "🔗" : "📄").font(.system(size: 10))
-            Text(entry.name).font(WB.topaz(10)).foregroundColor(.white).lineLimit(1)
+            Text(entry.name).font(theme.font(10)).foregroundColor(theme.sidebarText).lineLimit(1)
             Spacer(minLength: 0)
             if entry.isDir {
                 Text("").frame(width: 0)
             } else {
-                Text(byteSize(entry.size)).font(WB.topaz(9)).foregroundColor(.white.opacity(0.6))
-                Button("⤓") { onSave() }.buttonStyle(WBButtonStyle())
-                    .help("Save to the Mac")
+                Text(byteSize(entry.size)).font(theme.font(9)).foregroundColor(theme.sidebarText.opacity(0.6))
+                Button("⤓") { onSave() }.themedButton()
+                    .help(t("Save to the Mac", "Auf dem Mac sichern"))
             }
         }
         .padding(.horizontal, 4).padding(.vertical, 2)

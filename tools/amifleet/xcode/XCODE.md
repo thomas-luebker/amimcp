@@ -60,6 +60,7 @@ In the target's **Info** tab, add:
 - **Application Category** (optional): Utilities
 - **Privacy - Local Network Usage Description** →
   `amifleet reaches the amiagent daemons on your Amigas over your local network.`
+- **Localizations** (`CFBundleLocalizations`, an array) → `en`, `de`
 - Minimum Deployments is set on the target's **General** tab → **macOS 13.0**.
 
 ## 7. Signing & capabilities

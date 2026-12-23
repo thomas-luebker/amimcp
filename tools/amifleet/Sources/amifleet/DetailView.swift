@@ -2,8 +2,11 @@
 // EXECs AmigaDOS commands and shows rc + captured output.
 
 import SwiftUI
+import AmigaKit
 
 struct DetailView: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.language) private var t
     @EnvironmentObject var fleet: Fleet
     let machine: Machine
 
@@ -28,7 +31,7 @@ struct DetailView: View {
                     .frame(minWidth: 300, maxWidth: .infinity)
             }
         }
-        .background(WB.gray)
+        .background(theme.background)
         .navigationTitle("\(machine.name) — \(machine.host)")
     }
 
@@ -37,41 +40,43 @@ struct DetailView: View {
     private var header: some View {
         HStack(spacing: 8) {
             Circle().fill(status.online ? .green : .red).frame(width: 9, height: 9)
-            Text("\(machine.name)  ·  \(status.agent)").font(WB.topaz(12)).bold()
-                .foregroundColor(.white)
+            Text("\(machine.name)  ·  \(status.agent)").font(theme.font(12)).bold()
+                .titleText()
             Spacer()
-            Button("Unfreeze IMP") { unfreezeIMP() }
-                .buttonStyle(WBButtonStyle())
+            Button(t("Unfreeze IMP", "IMP lösen")) { unfreezeIMP() }
+                .themedButton()
                 .disabled(!status.online || running)
-                .help("Drop the imp3 player task to priority -1 so a spinning "
-                      + "UI cannot starve the MP3 decoder (needs agent 0.12+)")
-            Button("Refresh") { fleet.refreshNow() }.buttonStyle(WBButtonStyle())
+                .help(t("Drop the imp3 player task to priority -1 so a spinning "
+                        + "UI cannot starve the MP3 decoder (needs agent 0.12+)",
+                        "Setzt den imp3-Player auf Priorität -1, damit eine hängende "
+                        + "Oberfläche den MP3-Decoder nicht ausbremst (ab Agent 0.12)"))
+            Button(t("Refresh", "Aktualisieren")) { fleet.refreshNow() }.themedButton()
         }
         .padding(8)
-        .background(status.online ? WB.blue : WB.darkGray)
+        .titleBar(active: status.online)
     }
 
     private var report: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Report").font(WB.topaz(12)).bold().padding(.bottom, 2)
+                Text(t("Report", "Bericht")).font(theme.font(12)).bold().padding(.bottom, 2)
                 ForEach(status.info.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(key).font(WB.topaz(10)).foregroundColor(WB.darkEdge)
-                        Text(value).font(WB.topaz(11)).foregroundColor(.black)
+                        Text(key).font(theme.font(10)).foregroundColor(theme.secondaryText)
+                        Text(value).font(theme.font(11)).foregroundColor(theme.text)
                             .textSelection(.enabled)
                     }
                     .padding(.bottom, 3)
                 }
                 if let seen = status.lastSeen {
-                    Text("last seen \(seen.formatted(date: .omitted, time: .standard))")
-                        .font(WB.topaz(10)).foregroundColor(WB.darkEdge).padding(.top, 4)
+                    Text(t("last seen \(seen.formatted(date: .omitted, time: .standard))", "zuletzt gesehen \(seen.formatted(date: .omitted, time: .standard))"))
+                        .font(theme.font(10)).foregroundColor(theme.secondaryText).padding(.top, 4)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
         }
-        .background(Color.white.opacity(0.4))
+        .background(theme.inset(0.4))
         .bevel(sunken: true)
         .padding(8)
     }
@@ -82,18 +87,18 @@ struct DetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         if transcript.isEmpty {
-                            Text("AmigaDOS shell — commands run on \(machine.name) via EXEC.")
-                                .font(WB.topaz(11)).foregroundColor(WB.darkEdge)
+                            Text(t("AmigaDOS shell — commands run on \(machine.name) via EXEC.", "AmigaDOS-Shell: Befehle laufen per EXEC auf \(machine.name)."))
+                                .font(theme.font(11)).foregroundColor(theme.secondaryText)
                         }
                         ForEach(transcript) { e in
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("> \(e.command)").font(WB.topaz(11)).bold()
-                                    .foregroundColor(WB.blue)
-                                Text(e.output.isEmpty ? "(no output)" : e.output)
-                                    .font(WB.topaz(11)).foregroundColor(.black)
+                                Text("> \(e.command)").font(theme.mono(11)).bold()
+                                    .foregroundColor(theme.accent)
+                                Text(e.output.isEmpty ? t("(no output)", "(keine Ausgabe)") : e.output)
+                                    .font(theme.mono(11)).foregroundColor(theme.text)
                                     .textSelection(.enabled)
                                 if e.rc != 0 {
-                                    Text("rc \(e.rc)").font(WB.topaz(10)).foregroundColor(.red)
+                                    Text("rc \(e.rc)").font(theme.font(10)).foregroundColor(theme.error)
                                 }
                             }
                             .id(e.id)
@@ -106,19 +111,19 @@ struct DetailView: View {
                     if let last = transcript.last { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
             }
-            .background(Color.white.opacity(0.55))
+            .background(theme.inset(0.55))
             .bevel(sunken: true)
 
             HStack(spacing: 8) {
-                Text(running ? "…" : ">").font(WB.topaz(12)).bold()
-                TextField("Dir SYS: — press Return", text: $command)
+                Text(running ? "…" : ">").font(theme.mono(12)).bold()
+                TextField(t("Dir SYS: — press Return", "Dir SYS: und Return drücken"), text: $command)
                     .textFieldStyle(.plain)
-                    .font(WB.topaz(12))
+                    .font(theme.mono(12))
                     .onSubmit(run)
                     .disabled(running)
             }
             .padding(8)
-            .background(Color.white.opacity(0.7))
+            .background(theme.inset(0.7))
             .bevel(sunken: true)
         }
         .padding(8)
@@ -145,10 +150,10 @@ struct DetailView: View {
             """
             do {
                 let (rc, out) = try await machine.client.arexx(script)
-                transcript.append(ShellEntry(command: "Unfreeze IMP", rc: rc,
+                transcript.append(ShellEntry(command: t("Unfreeze IMP", "IMP lösen"), rc: rc,
                     output: out.trimmingCharacters(in: .whitespacesAndNewlines)))
             } catch {
-                transcript.append(ShellEntry(command: "Unfreeze IMP", rc: -1,
+                transcript.append(ShellEntry(command: t("Unfreeze IMP", "IMP lösen"), rc: -1,
                     output: error.localizedDescription))
             }
         }
