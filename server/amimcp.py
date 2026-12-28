@@ -1319,9 +1319,7 @@ def build_client() -> Amiga:
         if ami.discover(force=True):
             log(f"AMIGA_HOST=auto: found amiagent at {ami.host}:{ami.port}")
         else:
-            searched = ", ".join(f"{n}.0/24" for n in ami.searched) or "no local network"
-            log(f"AMIGA_HOST=auto: no amiagent on port {ami.port} in {searched}; "
-                "will look again on the first tool call.")
+            log(f"{ami._unreachable_hint()} Will look again on the first tool call.")
     return ami
 
 

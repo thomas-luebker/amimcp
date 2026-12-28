@@ -377,11 +377,13 @@ than a client one.
 An Amiga on DHCP does not keep its address, and Roadshow does not register a
 name with the router, so `AMIGA_HOST=auto` makes `amimcp` look for the agent
 itself: it tries port `7846` on every address of the PC's local `/24` networks
-in parallel (a couple of seconds) and keeps the first one that answers a `PING`
-with a proper frame. The search runs at startup, and again when the address it
+in parallel (a couple of seconds) and takes the one that answers a `PING` with a
+proper frame. If several answer, it takes none and lists them. The search runs at startup, and again when the address it
 found stops answering, so the Amiga can reboot into a new lease without
-touching the config. `AMIGA_SCAN` limits the search to the networks you name.
-The token still gates every command; discovery only finds the door.
+touching the config. `AMIGA_SCAN` limits the search to the `/24` networks or single addresses you
+name. Discovery does not authenticate what it finds, and `AMIGA_TOKEN` is sent
+to it: with more than one Amiga, or on a network you do not trust, use a fixed
+address.
 
 ## Security — read this before opening the port
 
