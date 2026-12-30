@@ -1302,14 +1302,25 @@ def build_client() -> Amiga:
             token = str(node.get("token", ""))
     if not host:
         log("Neither AMIGA_HOST nor a known AMIGA_NODE is set — every tool call "
-            "will fail until one is.")
-    return Amiga(
+            "will fail until one is. AMIGA_HOST=auto finds the Amiga on the LAN by itself.")
+    scan_env = os.environ.get("AMIGA_SCAN", "")
+    ami = Amiga(
         host=host or "0.0.0.0",
         port=int(port),
         token=token,
         timeout=float(os.environ.get("AMIGA_TIMEOUT", "30")),
         client=default_client_name(),
+        scan=[n for n in scan_env.split(",") if n.strip()] or None,
     )
+    if ami.auto:
+        # Do the first scan now so the host shows up in the server
+        # description, and so a missing Amiga is logged at startup rather
+        # than on the first tool call.
+        if ami.discover(force=True):
+            log(f"AMIGA_HOST=auto: found amiagent at {ami.host}:{ami.port}")
+        else:
+            log(f"{ami._unreachable_hint()} Will look again on the first tool call.")
+    return ami
 
 
 def default_client_name() -> str:
@@ -1348,7 +1359,7 @@ def main() -> int:
     ami = build_client()
     if "--probe" in sys.argv:
         return probe(ami)
-    log(f"serving MCP over stdio; Amiga at {ami.host}:{ami.port}")
+    log(f"serving MCP over stdio; Amiga at {ami.host or '(not found yet)'}:{ami.port}")
     Server(ami).run()
     return 0
 

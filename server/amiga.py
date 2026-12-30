@@ -8,6 +8,7 @@ Amiga.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import socket
@@ -16,6 +17,7 @@ import struct
 import tempfile
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 # Trust-on-first-use fingerprints of each agent's self-signed certificate.
@@ -249,6 +251,96 @@ def _frame(code: int, payload: bytes) -> bytes:
     return MAGIC + bytes([code, 0, 0, 0]) + struct.pack(">I", len(payload)) + payload
 
 
+AUTO_HOST = "auto"
+DISCOVERY_MIN_INTERVAL = 10.0  # seconds between rescans after a failure
+
+
+def local_networks() -> list[str]:
+    """The /24 prefixes ("192.168.1") of this machine's own IPv4 addresses.
+
+    Loopback, link-local and carrier-grade NAT ranges (VPNs such as Tailscale
+    live there) are left out: no Amiga is going to be found on them.
+    """
+    prefixes: list[str] = []
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except socket.gaierror:
+        infos = []
+    for info in infos:
+        ip = info[4][0]
+        octets = ip.split(".")
+        if len(octets) != 4:
+            continue
+        first, second = int(octets[0]), int(octets[1])
+        if first == 127 or (first == 169 and second == 254) or (first == 100 and 64 <= second <= 127):
+            continue
+        prefix = ".".join(octets[:3])
+        if prefix not in prefixes:
+            prefixes.append(prefix)
+    return prefixes
+
+
+def _scan_targets(networks: list[str]) -> list[str]:
+    """Expand "192.168.1", "192.168.1.0/24" or a single "192.168.1.42".
+
+    Anything else raises ValueError: a /16 quietly read as one host would look
+    exactly like an Amiga that is switched off.
+    """
+    targets: list[str] = []
+    for entry in networks:
+        net = entry.strip()
+        if not net:
+            continue
+        if net.count(".") == 2 and "/" not in net:
+            net += ".0"
+        if net.endswith(".0") and "/" not in net:
+            net += "/24"
+        try:
+            parsed = ipaddress.IPv4Network(net, strict=False)
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.prefixlen not in (24, 32):
+            raise ValueError(f"AMIGA_SCAN: {entry.strip()!r} is not a /24 network or a single IPv4 address")
+        if parsed.prefixlen == 32:
+            targets.append(str(parsed.network_address))
+        else:
+            targets.extend(str(ip) for ip in parsed.hosts())
+    return list(dict.fromkeys(targets))
+
+
+def _looks_like_agent(ip: str, port: int, timeout: float) -> bool:
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except OSError:
+        return False
+    with sock:
+        try:
+            sock.settimeout(2.0)
+            sock.sendall(_frame(CMD_PING, b""))
+            hdr = b""
+            while len(hdr) < HDRLEN:
+                chunk = sock.recv(HDRLEN - len(hdr))
+                if not chunk:
+                    return False
+                hdr += chunk
+        except OSError:
+            return False
+    # ST_AUTH is a valid answer: the agent is there, it just wants the token first.
+    return hdr[:4] == MAGIC and hdr[4] in (ST_OK, ST_AUTH)
+
+
+def discover_agents(port: int = 7846, networks: list[str] | None = None,
+                    timeout: float = 0.6, workers: int = 64) -> tuple[list[str], list[str]]:
+    """Find every amiagent on the LAN. Returns (hosts, networks searched)."""
+    nets = [n for n in (networks or local_networks()) if n.strip()]
+    targets = _scan_targets(nets)
+    if not targets:
+        return [], nets
+    with ThreadPoolExecutor(max_workers=min(workers, len(targets))) as pool:
+        answers = pool.map(lambda t: _looks_like_agent(t, port, timeout), targets)
+        return [ip for ip, found in zip(targets, answers) if found], nets
+
+
 class Amiga:
     """One connection per request.
 
@@ -259,8 +351,13 @@ class Amiga:
     """
 
     def __init__(self, host: str, port: int = 7846, token: str = "", timeout: float = 30.0,
-                 client: str | None = None):
-        self.host = host
+                 client: str | None = None, scan: list[str] | None = None):
+        # host="auto": find the agent on the LAN (see discover_agent) the first
+        # time it is needed, and again if it stops answering — an Amiga on DHCP
+        # may come back under a new address. `scan` narrows the search to the
+        # given networks instead of every local /24.
+        self.auto = host.strip().lower() == AUTO_HOST
+        self.host = "" if self.auto else host
         self.port = port
         self.token = token
         self.timeout = timeout
@@ -275,6 +372,49 @@ class Amiga:
         self.tls = os.environ.get("AMIGA_TLS", "off").lower() == "on"
         self.transport = "none"
         self._tls_retry_at = 0.0
+        self.scan = scan
+        self.searched: list[str] = []
+        self.candidates: list[str] = []
+        self.scan_error = ""
+        self._last_discovery = 0.0
+
+    # -- discovery --------------------------------------------------------
+
+    def discover(self, force: bool = False) -> bool:
+        """Look for the agent on the LAN; True if exactly one was found.
+
+        With several there is no telling which Amiga is meant, so none is taken.
+
+        Rate-limited so that a long outage does not cost a full subnet scan on
+        every single call.
+        """
+        now = time.monotonic()
+        if not force and now - self._last_discovery < DISCOVERY_MIN_INTERVAL:
+            return False
+        self._last_discovery = now
+        self.candidates, self.scan_error = [], ""
+        try:
+            self.candidates, self.searched = discover_agents(self.port, self.scan)
+        except ValueError as e:
+            self.scan_error = str(e)
+        if len(self.candidates) != 1:
+            return False
+        self.host = self.candidates[0]
+        return True
+
+    def _unreachable_hint(self) -> str:
+        if self.auto:
+            if self.scan_error:
+                return self.scan_error
+            if len(self.candidates) > 1:
+                return (f"AMIGA_HOST=auto found several amiagents on port {self.port} "
+                        f"({', '.join(self.candidates)}) and will not guess. "
+                        "Set AMIGA_HOST to the one you mean, or narrow AMIGA_SCAN to it.")
+            nets = ", ".join(f"{n}.0/24" if n.count(".") == 2 else n for n in self.searched) or "no network"
+            return (f"AMIGA_HOST=auto found no amiagent on port {self.port} in {nets}. "
+                    "Is the Amiga on, is its TCP stack up, and is amiagent running? "
+                    "AMIGA_SCAN=192.168.x.0/24 narrows or redirects the search.")
+        return "Is the Amiga on, is its TCP stack up, and is amiagent running?"
 
     # -- plumbing ---------------------------------------------------------
 
@@ -351,6 +491,28 @@ class Amiga:
             )
         raise AmigaError(body.decode("latin-1", "replace") or "unspecified agent error")
 
+    def _open(self) -> socket.socket:
+        """_connect(), finding the Amiga first (or again) when host is auto."""
+        if self.auto and not self.host:
+            if not self.discover():
+                raise AmigaUnreachable(self._unreachable_hint())
+        try:
+            return self._connect()
+        except OSError as e:
+            if self.auto:
+                # The address we found earlier may be stale: look again, once.
+                stale = self.host
+                if self.discover() and self.host != stale:
+                    self._tls_retry_at = 0.0
+                    try:
+                        return self._connect()
+                    except OSError as e2:
+                        e = e2
+            raise AmigaUnreachable(
+                f"cannot reach amiagent at {self.host}:{self.port} ({e}). "
+                + self._unreachable_hint()
+            ) from e
+
     def _request(self, code: int, payload: bytes = b"", timeout: float | None = None) -> bytes:
         try:
             return self._request_once(code, payload, timeout)
@@ -361,13 +523,7 @@ class Amiga:
             return self._request_once(code, payload, timeout)
 
     def _request_once(self, code: int, payload: bytes = b"", timeout: float | None = None) -> bytes:
-        try:
-            sock = self._connect()
-        except OSError as e:
-            raise AmigaUnreachable(
-                f"cannot reach amiagent at {self.host}:{self.port} ({e}). "
-                "Is the Amiga on, is its TCP stack up, and is amiagent running?"
-            ) from e
+        sock = self._open()
 
         with sock:
             sock.settimeout(timeout if timeout is not None else self.timeout)
