@@ -1703,7 +1703,53 @@ static int do_info(int sock)
  * there is nothing to repack. */
 static int screen_still_open(struct Screen *scr);   /* defined below */
 
-static int shot_truecolor(int sock, struct Screen *scr, struct RastPort *rp,
+/* Reading a screen has to hold off the task switcher (see screen_still_open),
+ * and while it does the whole machine stands still, the TCP stack included. A
+ * client watching a screen has it read twice a second. So it is read a few rows at a time, with
+ * everybody else let in between. A picture that changes meanwhile can come out
+ * part old, part new; the next look puts that right. */
+#define SLICE_PIXELS 4096UL     /* chunky: converted from bitplanes, slow */
+#define SLICE_BYTES 32768UL     /* truecolour: copied */
+
+/* How many of the `left` rows make one slice: at least one. */
+static UWORD slice_rows(ULONG limit, ULONG per_row, UWORD left)
+{
+    ULONG n = per_row ? limit / per_row : 1;
+    if (n < 1) n = 1;
+    return n < left ? (UWORD)n : left;
+}
+
+/* Between slices a screen can close and another open at the same address. */
+static int same_screen(struct Screen *scr, struct BitMap *bm, WORD width, WORD height)
+{
+    return screen_still_open(scr) && scr->RastPort.BitMap == bm &&
+           scr->Width == width && scr->Height == height;
+}
+
+/* Packed RGB24 of a rectangle into `pix`. 1 = done, 0 = ReadPixelArray failed,
+ * -1 = the screen closed. */
+static int read_truecolor(struct Screen *scr, UBYTE *pix,
+                          UWORD x, UWORD y, UWORD w, UWORD h)
+{
+    struct BitMap *bm = scr->RastPort.BitMap;
+    WORD sw = scr->Width, sh = scr->Height;
+    ULONG rowbytes = (ULONG)w * 3UL;
+    UWORD row, n;
+    int ok = 1;
+
+    for (row = 0; row < h && ok == 1; row += n) {
+        n = slice_rows(SLICE_BYTES, rowbytes, (UWORD)(h - row));
+        Forbid();
+        if (!same_screen(scr, bm, sw, sh)) ok = -1;
+        else ok = ReadPixelArray(pix + (ULONG)row * rowbytes, 0, 0, (UWORD)rowbytes,
+                                 &scr->RastPort, x, (UWORD)(y + row), w, n,
+                                 RECTFMT_RGB) != 0;
+        Permit();
+    }
+    return ok;
+}
+
+static int shot_truecolor(int sock, struct Screen *scr,
                           UWORD sx, UWORD sy, UWORD w, UWORD h)
 {
     ULONG rowbytes = (ULONG)w * 3UL;
@@ -1724,17 +1770,12 @@ static int shot_truecolor(int sock, struct Screen *scr, struct RastPort *rp,
     pix = (UBYTE *)AllocVec(pixbytes, MEMF_ANY);
     if (!pix) return send_err(sock, "not enough memory for the screen buffer");
 
-    /* Buffer is already allocated, so the read itself can run with the task
-     * switcher held off — that is what makes the screen safe to touch. The
-     * slow part (pushing it down the socket) happens after Permit(). */
-    Forbid();
-    if (!screen_still_open(scr)) {
-        Permit();
+    /* The slow part, pushing it down the socket, happens after the read. */
+    ok = read_truecolor(scr, pix, sx, sy, w, h);
+    if (ok < 0) {
         FreeVec(pix);
         return send_err(sock, "that screen closed while it was being captured");
     }
-    ok = (ReadPixelArray(pix, 0, 0, (UWORD)rowbytes, rp, sx, sy, w, h, RECTFMT_RGB) != 0);
-    Permit();
     if (!ok) {
         FreeVec(pix);
         return send_err(sock, "cybergraphics ReadPixelArray() failed");
@@ -1862,23 +1903,30 @@ static int grab_chunky(int sock, struct Screen *scr,
 
     /* Both buffers exist by now, so nothing here needs to allocate — which
      * means the read can run under Forbid() and the screen cannot vanish
-     * underneath it. Re-check it is still open first: it may already have
-     * closed between being looked up and getting here. */
-    Forbid();
-    if (!screen_still_open(scr)) {
-        Permit();
-        FreeBitMap(tempbm);
-        FreeVec(pix);
-        return send_err(sock, "that screen closed while it was being captured");
-    }
+     * underneath it. Re-check it is still open before every slice: it may have
+     * closed since it was looked up, or since the slice before. */
     {
-        LONG r = ReadPixelArray8(rp, x, y, (UWORD)(x + w - 1), (UWORD)(y + h - 1),
-                                 pix, &temprp);
-        Permit();
-        if (r == -1) {
+        struct BitMap *bm = rp->BitMap;
+        WORD sw = scr->Width, sh = scr->Height;
+        UWORD row, n;
+        LONG r = 0;
+        int open = 1;
+
+        for (row = 0; row < h && open && r != -1; row += n) {
+            n = slice_rows(SLICE_PIXELS, stride, (UWORD)(h - row));
+            Forbid();
+            open = same_screen(scr, bm, sw, sh);
+            if (open)
+                r = ReadPixelArray8(rp, x, (UWORD)(y + row), (UWORD)(x + w - 1),
+                                    (UWORD)(y + row + n - 1),
+                                    pix + (ULONG)row * stride, &temprp);
+            Permit();
+        }
+        if (!open || r == -1) {
             FreeBitMap(tempbm);
             FreeVec(pix);
-            return send_err(sock, "ReadPixelArray8() failed");
+            return send_err(sock, open ? "ReadPixelArray8() failed"
+                                       : "that screen closed while it was being captured");
         }
     }
     FreeBitMap(tempbm);
@@ -1937,7 +1985,7 @@ static int do_shot(int sock, const UBYTE *body, ULONG len)
 
     depth = (UWORD)GetBitMapAttr(scr->RastPort.BitMap, BMA_DEPTH);
     if (depth > 8)
-        return shot_truecolor(sock, scr, &scr->RastPort, x, y, w, h);
+        return shot_truecolor(sock, scr, x, y, w, h);
 
     if (!grab_chunky(sock, scr, x, y, w, h, &pix, pal, &ncolors)) return 0;
 
@@ -1989,10 +2037,11 @@ static int do_hash(int sock, const UBYTE *body, ULONG len)
         n = rowbytes * (ULONG)h;
         pix = (UBYTE *)AllocVec(n, MEMF_ANY);
         if (!pix) return send_err(sock, "not enough memory for the region buffer");
-        if (ReadPixelArray(pix, 0, 0, (UWORD)rowbytes, &scr->RastPort,
-                           x, y, w, h, RECTFMT_RGB) == 0) {
+        i = (ULONG)read_truecolor(scr, pix, x, y, w, h);
+        if (i != 1) {
             FreeVec(pix);
-            return send_err(sock, "cybergraphics ReadPixelArray() failed");
+            return send_err(sock, i ? "that screen closed while it was being read"
+                                    : "cybergraphics ReadPixelArray() failed");
         }
     } else {
         if (!grab_chunky(sock, scr, x, y, w, h, &pix, pal, &ncolors)) return 0;
