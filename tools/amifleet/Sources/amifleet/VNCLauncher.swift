@@ -38,16 +38,16 @@ enum VNCLauncher {
             let (rc, out) = (try? await client.exec("\(tool) install amivnc", deadline: 180)) ?? (-1, "")
             let installed = await isInstalled(client)
             if rc == 0 || installed {
-                return Result(ok: true, message: "AmiVNC installed.")
+                return Result(ok: true, message: Language.t("AmiVNC installed.", "AmiVNC ist installiert."))
             }
             // If the tool itself wasn't found, try the next spelling; otherwise
             // report what amipkg said.
             if !out.lowercased().contains("unknown command") && !out.isEmpty && rc != -1 {
-                return Result(ok: false, message: "amipkg couldn’t install AmiVNC:\n\(out.prefix(400))")
+                return Result(ok: false, message: Language.t("amipkg couldn’t install AmiVNC:\n\(out.prefix(400))", "amipkg konnte AmiVNC nicht installieren:\n\(out.prefix(400))"))
             }
         }
         return Result(ok: false,
-            message: "Couldn’t run amipkg to install AmiVNC. Install it on the Amiga: `amipkg install amivnc`.")
+            message: Language.t("Couldn’t run amipkg to install AmiVNC. Install it on the Amiga: `amipkg install amivnc`.", "amipkg ließ sich nicht starten. Installiere AmiVNC auf dem Amiga: `amipkg install amivnc`."))
     }
 
     /// Set the password and start AmiVNC detached, listening on \(port).
@@ -66,6 +66,6 @@ enum VNCLauncher {
         //    stopped remotely to switch flags on one port.
         let p = activePort(fast: fast)
         _ = try? await client.exec("Run >NIL: <NIL: \(exe) -s\(p)\(fast ? " -a" : "")", deadline: 10)
-        return Result(ok: true, message: "AmiVNC is serving :\(p).")
+        return Result(ok: true, message: Language.t("AmiVNC is serving :\(p).", "AmiVNC läuft auf :\(p)."))
     }
 }

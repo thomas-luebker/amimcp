@@ -53,12 +53,12 @@ final class RFBSession: ObservableObject {
     }
 
     private func bringUp() async {
-        phase = .checking; statusLine = "checking AmiVNC on \(machine.host)…"
+        phase = .checking; statusLine = Language.t("checking AmiVNC on \(machine.host)…", "prüfe AmiVNC auf \(machine.host)…")
         if await VNCLauncher.isInstalled(machine.client) {
             await launchAndStream()
         } else {
             phase = .needsInstall
-            statusLine = "AmiVNC isn’t installed on \(machine.name)."
+            statusLine = Language.t("AmiVNC isn’t installed on \(machine.name).", "AmiVNC ist auf \(machine.name) nicht installiert.")
         }
     }
 
@@ -66,7 +66,7 @@ final class RFBSession: ObservableObject {
     func installAndStart() {
         Task {
             phase = .installing
-            statusLine = "installing AmiVNC via amipkg (downloading from Aminet)…"
+            statusLine = Language.t("installing AmiVNC via amipkg (downloading from Aminet)…", "installiere AmiVNC per amipkg (Download aus dem Aminet)…")
             let r = await VNCLauncher.install(machine.client)
             if r.ok {
                 await launchAndStream()
@@ -79,7 +79,7 @@ final class RFBSession: ObservableObject {
     func retry() { Task { await bringUp() } }
 
     private func launchAndStream() async {
-        phase = .starting; statusLine = "starting AmiVNC…"
+        phase = .starting; statusLine = Language.t("starting AmiVNC…", "starte AmiVNC…")
         await VNCLauncher.startServer(machine.client, fast: fast)
         let client = RFBClient(host: machine.host, port: UInt16(VNCLauncher.activePort(fast: fast)))
         self.client = client
@@ -171,7 +171,7 @@ final class RFBSession: ObservableObject {
                 } catch { failedName = name }
             }
             if let failedName {
-                showToast("✗ upload failed: \(failedName)")
+                showToast(Language.t("✗ upload failed: \(failedName)", "✗ Hochladen fehlgeschlagen: \(failedName)"))
             } else if !done.isEmpty {
                 showToast("↑ \(done.joined(separator: ", ")) → \(dest)")
             }
@@ -235,6 +235,8 @@ final class RFBSession: ObservableObject {
 }
 
 struct RFBView: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.language) private var t
     @EnvironmentObject var fleet: Fleet
     let machine: Machine
     @StateObject private var session: RFBSession
@@ -251,27 +253,28 @@ struct RFBView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("\(machine.name) — VNC").font(WB.topaz(12)).bold().foregroundColor(.white)
-                Text(session.statusLine).font(WB.topaz(10)).foregroundColor(.white.opacity(0.85))
+                Text("\(machine.name) — VNC").font(theme.font(12)).bold().titleText()
+                Text(session.statusLine).font(theme.font(10)).titleText(secondary: true)
                 Spacer()
                 Picker("", selection: $scaleMode) {
-                    Text("Fit").tag(ScaleMode.fit)
+                    Text(t("Fit", "Passend")).tag(ScaleMode.fit)
                     Text("1×").tag(ScaleMode.actual)
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 84)
+                .pickerStyle(.segmented).labelsHidden().frame(width: t == .de ? 112 : 84)
+                .titleText()
                 Button("⛶") { NSApplication.shared.keyWindow?.toggleFullScreen(nil) }
-                    .buttonStyle(WBButtonStyle()).help("Full screen")
-                Toggle("Fast", isOn: Binding(get: { session.fast }, set: { session.setFast($0) }))
-                    .toggleStyle(.checkbox).font(WB.topaz(11)).foregroundColor(.white)
-                    .help("Low-bandwidth 256-colour mode (BGR233) — 4× less data, ideal on real 68k")
-                Toggle("Files", isOn: $showFiles)
-                    .toggleStyle(.checkbox).font(WB.topaz(11)).foregroundColor(.white)
-                    .help("Browse the Amiga's drives and drag files to the Mac")
+                    .themedButton().help(t("Full screen", "Vollbild"))
+                Toggle(t("Fast", "Schnell"), isOn: Binding(get: { session.fast }, set: { session.setFast($0) }))
+                    .toggleStyle(.checkbox).font(theme.font(11)).titleText()
+                    .help(t("Low-bandwidth 256-colour mode (BGR233) — 4× less data, ideal on real 68k", "Sparmodus mit 256 Farben (BGR233): ein Viertel der Daten, ideal für echte 68k"))
+                Toggle(t("Files", "Dateien"), isOn: $showFiles)
+                    .toggleStyle(.checkbox).font(theme.font(11)).titleText()
+                    .help(t("Browse the Amiga's drives and drag files to the Mac", "Laufwerke des Amigas durchsuchen und Dateien auf den Mac ziehen"))
                 Circle().fill(session.phase == .streaming ? Color.green : Color.red)
                     .frame(width: 9, height: 9)
             }
             .padding(8)
-            .background(WB.blue)
+            .titleBar()
 
             HStack(spacing: 0) {
                 GeometryReader { geo in
@@ -285,7 +288,7 @@ struct RFBView: View {
                 }
             }
         }
-        .background(WB.gray)
+        .background(theme.background)
         .navigationTitle("\(machine.name) — VNC")
         .onAppear { session.start() }
         .onDisappear { session.stop() }
@@ -343,7 +346,7 @@ struct RFBView: View {
 
     @ViewBuilder private func screenContent(displayed: CGSize) -> some View {
         ZStack {
-            WB.darkEdge.opacity(0.6)
+            theme.backdrop
             switch session.phase {
             case .streaming where session.image != nil:
                 Image(decorative: session.image!, scale: 1)
@@ -357,18 +360,19 @@ struct RFBView: View {
             case .offline(let why):
                 offlinePrompt(why)
             default:
-                Text(session.statusLine).font(WB.topaz(12)).foregroundColor(.white)
+                Text(session.statusLine).font(theme.font(12)).foregroundColor(.white)
             }
         }
+        .environment(\.colorScheme, .dark)     // the backdrop is dark in every theme
     }
 
     @ViewBuilder private var toastOverlay: some View {
         if let toast = session.toast {
             Text(toast)
-                .font(WB.topaz(11)).foregroundColor(.white)
+                .font(theme.font(11)).foregroundColor(.white)
                 .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(WB.blue.opacity(0.92))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(WB.darkEdge, lineWidth: 1))
+                .background(theme.toast)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(theme.outline, lineWidth: 1))
                 .cornerRadius(4).padding(.bottom, 12)
                 .transition(.opacity)
         }
@@ -376,33 +380,33 @@ struct RFBView: View {
 
     @ViewBuilder private var dropOverlay: some View {
         if let target = session.dropTarget {
-            Text("Drop \(target)")
-                .font(WB.topaz(12)).bold().foregroundColor(.white)
+            Text(t("Drop \(target)", "Ablegen \(target)"))
+                .font(theme.font(12)).bold().foregroundColor(.white)
                 .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(WB.amber.opacity(0.95))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(WB.darkEdge, lineWidth: 1))
+                .background(theme.warning)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(theme.outline, lineWidth: 1))
                 .cornerRadius(4).padding(.top, 12)
         }
     }
 
     private var installPrompt: some View {
         VStack(spacing: 12) {
-            Text("AmiVNC isn’t installed on \(machine.name).")
-                .font(WB.topaz(13)).foregroundColor(.white)
-            Text("amifleet can install it now with amipkg (downloads from Aminet).")
-                .font(WB.topaz(11)).foregroundColor(.white.opacity(0.8))
-            Button("Install AmiVNC") { session.installAndStart() }
-                .buttonStyle(WBButtonStyle())
+            Text(t("AmiVNC isn’t installed on \(machine.name).", "AmiVNC ist auf \(machine.name) nicht installiert."))
+                .font(theme.font(13)).foregroundColor(.white)
+            Text(t("amifleet can install it now with amipkg (downloads from Aminet).", "amifleet kann es jetzt per amipkg installieren (Download aus dem Aminet)."))
+                .font(theme.font(11)).foregroundColor(.white.opacity(0.8))
+            Button(t("Install AmiVNC", "AmiVNC installieren")) { session.installAndStart() }
+                .themedButton()
         }
         .padding(24)
     }
 
     private func offlinePrompt(_ why: String) -> some View {
         VStack(spacing: 12) {
-            Text("VNC unavailable").font(WB.topaz(13)).bold().foregroundColor(.white)
-            Text(why).font(WB.topaz(11)).foregroundColor(.white.opacity(0.85))
+            Text(t("VNC unavailable", "VNC nicht verfügbar")).font(theme.font(13)).bold().foregroundColor(.white)
+            Text(why).font(theme.font(11)).foregroundColor(.white.opacity(0.85))
                 .multilineTextAlignment(.center).frame(maxWidth: 460)
-            Button("Retry") { session.retry() }.buttonStyle(WBButtonStyle())
+            Button(t("Retry", "Erneut versuchen")) { session.retry() }.themedButton()
         }
         .padding(24)
     }

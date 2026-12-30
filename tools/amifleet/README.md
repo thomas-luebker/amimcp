@@ -3,7 +3,9 @@
 An Apple-Remote-Desktop-style console for every Amiga on your LAN. A native
 macOS/SwiftUI app that speaks the amimcp wire protocol
 ([`PROTOCOL.md`](../../PROTOCOL.md)) **directly** — no MCP server, no Python,
-no LLM in the loop. Dressed like a Workbench 3.x window because of course it is.
+no LLM in the loop. Dressed like Workbench 3 because of course it is — or like
+Workbench 1.2, or as a plain macOS app (**Settings**, ⌘,).
+In English and German.
 
 ![the fleet board](docs/board.png)
 
@@ -58,8 +60,10 @@ A fresh launch starts empty. Two ways in:
 - **Add a machine…** — type a host, port and token by hand (for a machine on
   another subnet, or reached through a port-forward like a local FS-UAE).
 
-Machines persist in `UserDefaults`; right-click a tile to **Edit…** its token
-or **Remove** it. Everything is plain TCP request/response, so it works against
+Machines persist in `UserDefaults`, their tokens in the macOS login keychain
+(tokens saved by older versions are moved there on first launch). A rebuilt,
+unsigned binary counts as a different program, so macOS may ask once for access
+to the saved tokens. Right-click a tile to **Edit…** its token or **Remove** it. Everything is plain TCP request/response, so it works against
 any `amiagent` 0.1.1+ — the live screen needs 0.5.0+ for `HASH`, and RTG
 capture needs a `cybergraphics.library` screen.
 
@@ -88,21 +92,29 @@ The icon is rendered from `icon/makeicon.swift` (CoreGraphics, no deps);
 `icon/icon-1024.png` is the committed master `package.sh` slices into the
 `.icns`.
 
-It starts with the three machines from the amimcp fleet (A4000, PiStorm,
-FS-UAE), all on token `a4000`; edit or add your own with **Add…**, and the
-list persists in `UserDefaults`. Everything is a plain TCP request/response, so
-it works against any `amiagent` 0.1.1+ — the live screen needs 0.5.0+ for
-`HASH`, and RTG capture needs a `cybergraphics.library` screen.
-
 ## How it's built
 
 - `AmigaKit/AmigaWire.swift` — the protocol as a standalone library, on
   blocking BSD sockets (one request per connection, AUTH-then-command,
   big-endian framing) with async wrappers. Shared by the GUI and the test CLI.
-- `amifleet/Models.swift` — the `Fleet` store: polling, discovery, persistence.
+- `AmigaKit/AmigaText.swift` — Latin-1 in both directions; the wire is not UTF-8.
+- `AmigaKit/TLSTransport.swift` — optional TLS (plain port + 1) with a pinned
+  certificate. Plain is used only for an agent that never answered over TLS.
+- `AmigaKit/MachineStore.swift` — the saved list, with tokens in the keychain.
+- `AmigaKit/Language.swift` — English and German, written side by side where they
+  are used: `t("Refresh", "Aktualisieren")`. Rare protocol errors stay English.
+- `amifleet/Theme.swift` — the three looks. Views ask the environment's theme for
+  a role (`text`, `card`, `titleBar()`), never for a colour.
+- `amifleet/Models.swift` — the `Fleet` store: polling and discovery.
 - `amifleet/{FleetView,DetailView,ScreenView}.swift` — the three window kinds.
   `ScreenView` drops to an AppKit `NSView` to catch raw mouse and key events
   and translate macOS keycodes to Amiga rawkeys.
+
+## Tests
+
+`swift test` covers the text encoding, TLS pinning and fallback, and token
+storage. It needs Xcode, `python3` and `openssl`, but no Amiga; one test briefly
+creates and deletes an item in your login keychain.
 
 ## Testing the input path
 

@@ -12,12 +12,14 @@ public enum AmigaWireError: LocalizedError {
     case unreachable(String)
     case refused(String)        // agent answered ST_ERR; message is its text
     case authRequired
+    case unencodable(Character) // no such character in the Amiga's Latin-1
 
     public var errorDescription: String? {
         switch self {
         case .unreachable(let why): return why
         case .refused(let msg): return msg
-        case .authRequired: return "agent wants a token (AUTH_REQUIRED)"
+        case .authRequired: return Language.t("agent wants a token (AUTH_REQUIRED)", "Agent verlangt ein Token (AUTH_REQUIRED)")
+        case .unencodable(let c): return Language.t("the Amiga's character set has no “\(c)”", "Der Zeichensatz des Amigas kennt kein „\(c)“")
         }
     }
 }
@@ -95,47 +97,88 @@ public struct AmigaClient: Sendable {
     private var tlsPort: UInt16 { port &+ 1 }
 
     /// Which transport a host resolved to: true = TLS, false = plain, nil = not
-    /// yet contacted. For diagnostics/tests.
-    public static func tlsStatus(host: String) -> Bool? { TLSAvailability.status(host) }
+    /// yet contacted.
+    public static func tlsStatus(host: String, port: UInt16 = 7846) -> Bool? {
+        TLSAvailability.status(host, port &+ 1)
+    }
+
+    /// True once this agent has answered over TLS: from then on the client
+    /// refuses to talk to it unencrypted.
+    public var hasPinnedCertificate: Bool { TOFUStore.pin(host: host, port: tlsPort) != nil }
+
+    /// Forget the pinned certificate — after the agent was reinstalled, or went
+    /// back to a build without TLS. The next contact starts from scratch.
+    public func forgetCertificate() {
+        TOFUStore.forget(host: host, port: tlsPort)
+        TLSAvailability.reset(host, tlsPort)
+    }
 
     public func request(_ code: UInt8, _ payload: Data = Data(),
                  timeout: TimeInterval = 10) throws -> Data {
-        // Prefer TLS when the machine offers it; remember per host so a
-        // plain-only agent isn't probed on the TLS port every time. A TLS
-        // transport failure falls back to plain; a real agent error (refused /
-        // auth) inside a working tunnel propagates unchanged.
-        if TLSAvailability.shouldTry(host) {
+        let auth = try AmigaText.encode(token)
+        // Prefer TLS. Plain is used only for an agent that has never answered
+        // over TLS, and only when the tunnel could not be opened at all: once a
+        // command may have been sent, repeating it could run it twice.
+        let pinned = hasPinnedCertificate
+        var tlsFailed = false
+        if pinned || TLSAvailability.shouldTry(host, tlsPort) {
+            let t = TLSTransport(host: host, port: tlsPort, timeout: timeout)
+            defer { t.close() }
             do {
-                let r = try requestTLS(code, payload, timeout: timeout)
-                TLSAvailability.record(host, works: true)
-                return r
-            } catch is TLSError {
-                TLSAvailability.record(host, works: false)
+                try t.open()
+            } catch let e as TLSError {
+                switch e {
+                case .certificateChanged: throw e
+                case .unavailable(let why, let offline):
+                    if pinned {
+                        throw AmigaWireError.unreachable(
+                            offline ? why : Language.t("TLS failed, not going unencrypted: \(why)",
+                                                            "TLS fehlgeschlagen, kein Wechsel auf Klartext: \(why)"))
+                    }
+                }
+                tlsFailed = true
             }
+            if !tlsFailed { return try exchangeTLS(t, code, payload, auth: auth) }
         }
         let fd = try connect(timeout: timeout)
         defer { close(fd) }
         applyIOTimeout(fd, timeout)
-        if !token.isEmpty {
-            try sendFrame(fd, Self.cmdAuth, Data(token.utf8))
+        // Only now is it "no TLS here" rather than "switched off just now".
+        if tlsFailed { TLSAvailability.recordPlain(host, tlsPort) }
+        if !auth.isEmpty {
+            try sendFrame(fd, Self.cmdAuth, auth)
             _ = try readResponse(fd)     // empty OK, or throws
         }
         try sendFrame(fd, code, payload)
         return try readResponse(fd)
     }
 
-    /// One request/response over TLS (Network.framework). Throws `TLSError` when
-    /// the encrypted transport itself is unavailable (so the caller falls back).
-    private func requestTLS(_ code: UInt8, _ payload: Data, timeout: TimeInterval) throws -> Data {
-        let t = TLSTransport(host: host, port: tlsPort)
-        defer { t.close() }
-        try t.open(timeout: timeout)
-        if !token.isEmpty {
-            try t.send(Self.buildFrame(Self.cmdAuth, Data(token.utf8)))
-            _ = try Self.parseResponse { try t.recvExact($0) }
+    /// One request/response inside an open tunnel.
+    private func exchangeTLS(_ t: TLSTransport, _ code: UInt8, _ payload: Data,
+                             auth: Data) throws -> Data {
+        // Pin on the first well-formed answer, so that some unrelated TLS
+        // service met during a LAN scan is not remembered as an agent.
+        func read() throws -> Data {
+            do {
+                let body = try Self.parseResponse { try t.recvExact($0) }
+                try t.commitPin()
+                return body
+            } catch let e as AmigaWireError {
+                switch e {
+                case .refused, .authRequired: try t.commitPin()
+                default: break
+                }
+                throw e
+            }
+        }
+        if !auth.isEmpty {
+            try t.send(Self.buildFrame(Self.cmdAuth, auth))
+            _ = try read()
         }
         try t.send(Self.buildFrame(code, payload))
-        return try Self.parseResponse { try t.recvExact($0) }
+        let body = try read()
+        TLSAvailability.recordTLS(host, tlsPort)
+        return body
     }
 
     /// Build a wire frame — shared by the plain and TLS paths.
@@ -163,7 +206,7 @@ public struct AmigaClient: Sendable {
         let body = try recv(Int(length))
         switch status {
         case 0x00: return body
-        case 0x01: throw AmigaWireError.refused(String(decoding: body, as: UTF8.self))
+        case 0x01: throw AmigaWireError.refused(AmigaText.decode(body))
         case 0x02: throw AmigaWireError.authRequired
         default: throw AmigaWireError.unreachable("unknown status \(status)")
         }
@@ -181,7 +224,7 @@ public struct AmigaClient: Sendable {
             var sent = 0
             while sent < raw.count {
                 let n = send(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent, 0)
-                guard n > 0 else { throw AmigaWireError.unreachable("send failed: \(errnoText())") }
+                guard n > 0 else { throw AmigaWireError.unreachable(Language.t("send failed: \(errnoText())", "Senden fehlgeschlagen: \(errnoText())")) }
                 sent += n
             }
         }
@@ -202,7 +245,7 @@ public struct AmigaClient: Sendable {
         let body = try recvExact(fd, Int(length))
         switch status {
         case 0x00: return body
-        case 0x01: throw AmigaWireError.refused(String(decoding: body, as: UTF8.self))
+        case 0x01: throw AmigaWireError.refused(AmigaText.decode(body))
         case 0x02: throw AmigaWireError.authRequired
         default: throw AmigaWireError.unreachable("unknown status \(status)")
         }
@@ -215,8 +258,8 @@ public struct AmigaClient: Sendable {
             let want = min(buf.count, n - out.count)
             let got = recv(fd, &buf, want, 0)
             guard got > 0 else {
-                throw AmigaWireError.unreachable(got == 0 ? "connection closed mid-frame"
-                                                          : "recv failed: \(errnoText())")
+                throw AmigaWireError.unreachable(got == 0 ? Language.t("connection closed mid-frame", "Verbindung mitten in der Antwort getrennt")
+                                                          : Language.t("recv failed: \(errnoText())", "Empfang fehlgeschlagen: \(errnoText())"))
             }
             out.append(contentsOf: buf[0..<got])
         }
@@ -231,7 +274,7 @@ public struct AmigaClient: Sendable {
                              ai_addr: nil, ai_next: nil)
         var res: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(host, String(port), &hints, &res) == 0, let info = res else {
-            throw AmigaWireError.unreachable("cannot resolve \(host)")
+            throw AmigaWireError.unreachable(Language.t("cannot resolve \(host)", "\(host) nicht gefunden"))
         }
         defer { freeaddrinfo(res) }
 
@@ -243,19 +286,19 @@ public struct AmigaClient: Sendable {
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         let rc = Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
         if rc != 0 && errno != EINPROGRESS {
-            close(fd); throw AmigaWireError.unreachable("connect: \(errnoText())")
+            close(fd); throw AmigaWireError.unreachable(Language.t("connect: \(errnoText())", "Verbinden: \(errnoText())"))
         }
         if rc != 0 {
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
             let ready = poll(&pfd, 1, Int32(timeout * 1000))
             guard ready == 1 else {
-                close(fd); throw AmigaWireError.unreachable("connect timeout to \(host)")
+                close(fd); throw AmigaWireError.unreachable(Language.t("connect timeout to \(host)", "Keine Verbindung zu \(host) (Zeitüberschreitung)"))
             }
             var err: Int32 = 0
             var len = socklen_t(MemoryLayout<Int32>.size)
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
             guard err == 0 else {
-                close(fd); throw AmigaWireError.unreachable("connect: \(String(cString: strerror(err)))")
+                close(fd); throw AmigaWireError.unreachable(Language.t("connect: \(posixText(err))", "Verbinden: \(posixText(err))"))
             }
         }
         _ = fcntl(fd, F_SETFL, flags)
@@ -270,7 +313,7 @@ public struct AmigaClient: Sendable {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
 
-    private func errnoText() -> String { String(cString: strerror(errno)) }
+    private func errnoText() -> String { posixText(errno) }
 }
 
 // ---- async high-level API -----------------------------------------------
@@ -282,13 +325,13 @@ extension AmigaClient {
 
     public func ping(timeout: TimeInterval = 10) async throws -> String {
         let body = try await detached { try request(Self.cmdPing, timeout: timeout) }
-        return String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return AmigaText.decode(body).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func info() async throws -> [String: String] {
         let body = try await detached { try request(Self.cmdInfo) }
         var out: [String: String] = [:]
-        for line in String(decoding: body, as: UTF8.self).split(separator: "\n") {
+        for line in AmigaText.decode(body).split(separator: "\n") {
             if let eq = line.firstIndex(of: "=") {
                 out[String(line[..<eq])] = String(line[line.index(after: eq)...])
             }
@@ -301,25 +344,25 @@ extension AmigaClient {
         var built = Data()
         var d = deadline.bigEndian
         withUnsafeBytes(of: &d) { built.append(contentsOf: $0) }
-        built.append(Data(command.unicodeScalars.map { UInt8($0.value & 0xFF) }))
+        try built.append(AmigaText.encode(command))
         let payload = built
         let body = try await detached {
             try request(Self.cmdExec, payload, timeout: TimeInterval(deadline) + 15)
         }
         guard body.count >= 4 else { throw AmigaWireError.unreachable("short EXEC reply") }
         let rc = body.prefix(4).withUnsafeBytes { Int32(bigEndian: $0.load(as: Int32.self)) }
-        return (rc, String(decoding: body.dropFirst(4), as: UTF8.self))
+        return (rc, AmigaText.decode(body.dropFirst(4)))
     }
 
     /// Run an ARexx program string on the Amiga; returns (rc, RESULT). The
     /// source IS the program (not a filename), so `address 'DOPUS.1'; 'cmd'`
     /// drives any ARexx-aware app. Needs ARexx (RexxMast) running.
     public func arexx(_ source: String, timeout: TimeInterval = 60) async throws -> (Int32, String) {
-        let payload = Data(source.unicodeScalars.map { UInt8($0.value & 0xFF) })
+        let payload = try AmigaText.encode(source)
         let body = try await detached { try request(Self.cmdArexx, payload, timeout: timeout) }
         guard body.count >= 4 else { throw AmigaWireError.unreachable("short AREXX reply") }
         let rc = body.prefix(4).withUnsafeBytes { Int32(bigEndian: $0.load(as: Int32.self)) }
-        return (rc, String(decoding: body.dropFirst(4), as: UTF8.self))
+        return (rc, AmigaText.decode(body.dropFirst(4)))
     }
 
     public func screens() async throws -> [AmigaScreenInfo] {
@@ -335,7 +378,7 @@ extension AmigaClient {
             let idx = u8(); let w = u16(); let h = u16(); let depth = u8()
             i = body.index(i, offsetBy: 4)          // modeid, unused here
             let tlen = u8()
-            let title = String(decoding: body[i..<body.index(i, offsetBy: tlen)], as: UTF8.self)
+            let title = AmigaText.decode(body[i..<body.index(i, offsetBy: tlen)])
             i = body.index(i, offsetBy: tlen)
             out.append(AmigaScreenInfo(index: idx, width: w, height: h, depth: depth, title: title))
         }
@@ -352,9 +395,9 @@ extension AmigaClient {
 
     /// A directory listing. `path` is an AmigaDOS dir like `Work:` or `SYS:Tools`.
     public func listDir(_ path: String) async throws -> [AmigaDirEntry] {
-        let body = try await detached { try request(Self.cmdList, Data(path.unicodeScalars.map { UInt8($0.value & 0xFF) })) }
+        let body = try await detached { try request(Self.cmdList, AmigaText.encode(path)) }
         var out: [AmigaDirEntry] = []
-        for line in String(decoding: body, as: UTF8.self).split(separator: "\n") {
+        for line in AmigaText.decode(body).split(separator: "\n") {
             // type <TAB> size <TAB> protection <TAB> date <TAB> name  (name last:
             // AmigaDOS names may contain spaces but never tabs).
             let parts = line.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false)
@@ -373,14 +416,14 @@ extension AmigaClient {
     /// List the Amiga's public message ports — what ARexx can `address`.
     public func rexxPorts() async throws -> [String] {
         let body = try await detached { try request(Self.cmdRexxPorts) }
-        return String(decoding: body, as: UTF8.self).split(separator: "\n").map(String.init)
+        return AmigaText.decode(body).split(separator: "\n").map(String.init)
     }
 
     /// Download a file's raw bytes (single frame; ≤ 16 MB). Use `download` for
     /// arbitrary sizes.
     public func getFile(_ path: String, timeout: TimeInterval = 120) async throws -> Data {
         try await detached {
-            try request(Self.cmdGet, Data(path.unicodeScalars.map { UInt8($0.value & 0xFF) }), timeout: timeout)
+            try request(Self.cmdGet, AmigaText.encode(path), timeout: timeout)
         }
     }
 
@@ -389,7 +432,7 @@ extension AmigaClient {
         var payload = Data()
         var o = UInt32(offset).bigEndian; withUnsafeBytes(of: &o) { payload.append(contentsOf: $0) }
         var l = UInt32(length).bigEndian; withUnsafeBytes(of: &l) { payload.append(contentsOf: $0) }
-        payload.append(Data(path.unicodeScalars.map { UInt8($0.value & 0xFF) }))
+        try payload.append(AmigaText.encode(path))
         let built = payload
         return try await detached { try request(Self.cmdGetRange, built, timeout: timeout) }
     }
@@ -457,7 +500,7 @@ extension AmigaClient {
 
     /// Upload raw bytes to `path` (creating/overwriting the file).
     public func putFile(_ path: String, _ data: Data, timeout: TimeInterval = 120) async throws {
-        let pathBytes = Data(path.unicodeScalars.map { UInt8($0.value & 0xFF) })
+        let pathBytes = try AmigaText.encode(path)
         var built = Data()
         var len = UInt16(pathBytes.count).bigEndian
         withUnsafeBytes(of: &len) { built.append(contentsOf: $0) }
@@ -473,7 +516,7 @@ extension AmigaClient {
     /// PROTOCOL.md UITREE). Parse with `FleetUINode.parse`.
     public func uiTree() async throws -> String {
         let body = try await detached { try request(Self.cmdUITree) }
-        return String(decoding: body, as: UTF8.self)
+        return AmigaText.decode(body)
     }
 
     /// Click a gadget by identity: `gadget` is a GadgetID or a label/role
@@ -482,23 +525,23 @@ extension AmigaClient {
     @discardableResult
     public func uiClick(gadget: String, window: String = "", double: Bool = false) async throws -> String {
         let payload = "\(double ? "dclick" : "click")\t\(window)\t\(gadget)"
-        let body = try await detached { try request(Self.cmdUIAct, Data(payload.utf8)) }
-        return String(decoding: body, as: UTF8.self)
+        let body = try await detached { try request(Self.cmdUIAct, AmigaText.encode(payload)) }
+        return AmigaText.decode(body)
     }
 
     /// A window's menu strip as text (default: the active window). See
     /// PROTOCOL.md MENUS.
     public func menus(window: String = "") async throws -> String {
-        let body = try await detached { try request(Self.cmdMenus, Data(window.utf8)) }
-        return String(decoding: body, as: UTF8.self)
+        let body = try await detached { try request(Self.cmdMenus, AmigaText.encode(window)) }
+        return AmigaText.decode(body)
     }
 
     /// Invoke a menu item by its shortcut character (right-Amiga+char).
     @discardableResult
     public func menuShortcut(_ char: Character) async throws -> String {
         let payload = "menushort\t\t\(char)"
-        let body = try await detached { try request(Self.cmdUIAct, Data(payload.utf8)) }
-        return String(decoding: body, as: UTF8.self)
+        let body = try await detached { try request(Self.cmdUIAct, AmigaText.encode(payload)) }
+        return AmigaText.decode(body)
     }
 
     public func screenshot(timeout: TimeInterval = 60) async throws -> AmigaScreenshot {
@@ -556,7 +599,7 @@ extension AmigaClient {
 
     public func type(_ text: String) async throws {
         // Latin-1, mapped through the Amiga's own keymap on the far side.
-        let bytes = text.unicodeScalars.compactMap { $0.value <= 0xFF ? UInt8($0.value) : nil }
+        let bytes = AmigaText.encodeDropping(text)
         guard !bytes.isEmpty else { return }
         let p = Data([4] + bytes)                        // IN_TEXT
         _ = try await detached { try request(Self.cmdInput, p) }

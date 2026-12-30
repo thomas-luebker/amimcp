@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Linked into the bare `swift run` binary so macOS localises its menus.
+     The packaged app has its own, written by package.sh. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>amifleet</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array><string>en</string><string>de</string></array>
+</dict>
+</plist>

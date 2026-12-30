@@ -6,31 +6,33 @@ import SwiftUI
 import AmigaKit
 
 struct InspectorPanel: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.language) private var t
     let client: AmigaClient
     /// Called after an action so the live screen pulls a fresh frame.
     var onAction: () -> Void = {}
 
     @State private var tree = FleetUITree(screen: "", windows: [])
-    @State private var status = "Loading object tree…"
+    @State private var status = Language.t("Loading object tree…", "Objektbaum wird geladen…")
     @State private var busy = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text("Inspector").font(WB.topaz(12)).bold().foregroundColor(.white)
+                Text("Inspector").font(theme.font(12)).bold().titleText()
                 if !tree.screen.isEmpty {
-                    Text(tree.screen).font(WB.topaz(9)).foregroundColor(.white.opacity(0.7))
+                    Text(tree.screen).font(theme.font(9)).titleText(secondary: true)
                         .lineLimit(1)
                 }
                 Spacer()
-                Button(busy ? "…" : "Refresh") { load() }
-                    .buttonStyle(WBButtonStyle()).disabled(busy)
+                Button(busy ? "…" : t("Refresh", "Aktualisieren")) { load() }
+                    .themedButton().disabled(busy)
             }
             .padding(6)
-            .background(WB.blue)
+            .titleBar()
 
             if tree.windows.isEmpty {
-                Text(status).font(WB.topaz(11)).foregroundColor(WB.darkEdge)
+                Text(status).font(theme.font(11)).foregroundColor(theme.secondaryText)
                     .multilineTextAlignment(.center).padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -42,12 +44,12 @@ struct InspectorPanel: View {
                                     if win.active {
                                         Circle().fill(.green).frame(width: 7, height: 7)
                                     }
-                                    Text(win.displayTitle).font(WB.topaz(11)).bold()
-                                        .foregroundColor(.black).lineLimit(1)
+                                    Text(win.displayTitle).font(theme.font(11)).bold()
+                                        .foregroundColor(theme.text).lineLimit(1)
                                 }
                                 .padding(.horizontal, 6).padding(.vertical, 3)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(WB.darkGray.opacity(0.25))
+                                .background(theme.section)
 
                                 ForEach(win.gadgets) { g in
                                     GadgetRow(gadget: g) { act(win, g) }
@@ -61,7 +63,7 @@ struct InspectorPanel: View {
             }
         }
         .frame(width: 300)
-        .background(WB.gray)
+        .background(theme.background)
         .onAppear { load() }
     }
 
@@ -70,9 +72,9 @@ struct InspectorPanel: View {
         Task {
             defer { busy = false }
             do {
-                let t = try await client.uiTree()
-                tree = FleetUITree.parse(t)
-                if tree.windows.isEmpty { status = "No standard-GUI windows on the frontmost screen." }
+                let text = try await client.uiTree()
+                tree = FleetUITree.parse(text)
+                if tree.windows.isEmpty { status = t("No standard-GUI windows on the frontmost screen.", "Keine Standard-Fenster auf dem vordersten Bildschirm.") }
             } catch {
                 status = error.localizedDescription
             }
@@ -93,19 +95,21 @@ struct InspectorPanel: View {
 
 /// One clickable gadget row: role tag, label/value, and a hint of its bounds.
 struct GadgetRow: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.language) private var t
     let gadget: FleetUIGadget
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Text(gadget.kind).font(WB.topaz(9))
-                    .foregroundColor(WB.blue).frame(width: 62, alignment: .leading)
-                Text(gadget.display).font(WB.topaz(11)).foregroundColor(.black)
+                Text(gadget.kind).font(theme.font(9))
+                    .foregroundColor(theme.accent).frame(width: 62, alignment: .leading)
+                Text(gadget.display).font(theme.font(11)).foregroundColor(theme.text)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if gadget.state != "-" {
-                    Text(gadget.state).font(WB.topaz(9)).foregroundColor(WB.darkEdge)
+                    Text(gadget.state).font(theme.font(9)).foregroundColor(theme.secondaryText)
                 }
             }
             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -113,6 +117,6 @@ struct GadgetRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Click \(gadget.display) on the Amiga (\(gadget.x),\(gadget.y) \(gadget.w)×\(gadget.h))")
+        .help(t("Click \(gadget.display) on the Amiga (\(gadget.x),\(gadget.y) \(gadget.w)×\(gadget.h))", "\(gadget.display) auf dem Amiga anklicken (\(gadget.x),\(gadget.y) \(gadget.w)×\(gadget.h))"))
     }
 }
